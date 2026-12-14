@@ -14,6 +14,9 @@ type TorrentMeta struct {
 	Seeders     int
 	InfoHash    string
 	ParsedTitle parser.Parsed
+	Series      bool
+	Season      int
+	Episode     int
 }
 
 const TTL = 2 * time.Hour

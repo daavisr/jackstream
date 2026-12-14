@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,8 @@ var videoExt = map[string]string{
 	".webm": "video/webm",
 	".ts":   "video/mp2t",
 }
+
+var episodeFileMarkerRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})E(\d+)(?:$|[^0-9])`)
 
 type activeEntry struct {
 	t          *torrent.Torrent
@@ -201,7 +204,17 @@ func (c *Client) AddTorrent(ctx context.Context, torrentID string) (*torrent.Tor
 	return t, nil
 }
 
-func pickVideoFile(t *torrent.Torrent) *torrent.File {
+func pickVideoFile(t *torrent.Torrent, series bool, season, episode int) *torrent.File {
+	if series {
+		for _, f := range t.Files() {
+			ext := strings.ToLower(path.Ext(f.DisplayPath()))
+			if _, ok := videoExt[ext]; ok && matchesEpisodeFilename(f.DisplayPath(), season, episode) {
+				return f
+			}
+		}
+		return nil
+	}
+
 	var videos []*torrent.File
 	for _, f := range t.Files() {
 		ext := strings.ToLower(path.Ext(f.DisplayPath()))
@@ -223,6 +236,20 @@ func pickVideoFile(t *torrent.Torrent) *torrent.File {
 		}
 	}
 	return best
+}
+
+func matchesEpisodeFilename(name string, season, episode int) bool {
+	if season <= 0 || episode <= 0 {
+		return false
+	}
+	for _, match := range episodeFileMarkerRe.FindAllStringSubmatch(name, -1) {
+		matchedSeason, _ := strconv.Atoi(match[1])
+		matchedEpisode, _ := strconv.Atoi(match[2])
+		if matchedSeason == season && matchedEpisode == episode {
+			return true
+		}
+	}
+	return false
 }
 
 func mimeFor(name string) string {
@@ -261,7 +288,8 @@ func (c *Client) StreamFile(w http.ResponseWriter, r *http.Request, torrentID st
 		return nil
 	}
 
-	file := pickVideoFile(t)
+	meta, _ := store.Get(torrentID)
+	file := pickVideoFile(t, meta.Series, meta.Season, meta.Episode)
 	if file == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)

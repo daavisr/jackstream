@@ -16,6 +16,8 @@ services:
     image: ghcr.io/lborruto/jackstream:latest
     container_name: jackstream
     build: .
+    environment:
+      - DEBUG=1
     ports:
       - "7000:7000"   # HTTP (configure page + localhost Stremio)
       - "7001:7001"   # HTTPS (for Stremio clients on other LAN devices)

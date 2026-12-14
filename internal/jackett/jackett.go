@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lborruto/jackstream/internal/config"
+	"github.com/lborruto/jackstream/internal/debuglog"
 	"github.com/lborruto/jackstream/internal/parser"
 	"github.com/lborruto/jackstream/internal/tmdb"
 )
@@ -51,8 +52,11 @@ type jackettResponse struct {
 }
 
 var (
-	httpClient = http.DefaultClient
-	btihRe     = regexp.MustCompile(`xt=urn:btih:([a-zA-Z0-9]+)`)
+	httpClient       = http.DefaultClient
+	btihRe           = regexp.MustCompile(`xt=urn:btih:([a-zA-Z0-9]+)`)
+	episodeMarkerRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})E(\d+)(?:$|[^0-9])`)
+	seasonRangeRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})\s*-\s*S?(\d{1,2})(?:$|[^0-9])`)
+	seasonMarkerRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})(?:$|[^e0-9])`)
 )
 
 func requestTimeout() time.Duration {
@@ -74,9 +78,6 @@ func buildQuery(title string, meta tmdb.Meta, kind string) string {
 	}
 	switch kind {
 	case "series":
-		if meta.Season > 0 || meta.Episode > 0 {
-			return fmt.Sprintf("%s S%02dE%02d", title, meta.Season, meta.Episode)
-		}
 		return title
 	case "movie":
 		if meta.Year > 0 {
@@ -84,6 +85,27 @@ func buildQuery(title string, meta tmdb.Meta, kind string) string {
 		}
 	}
 	return title
+}
+
+func matchesSeriesRelease(title string, season, episode int) bool {
+	if season <= 0 || episode <= 0 {
+		return true
+	}
+	if match := episodeMarkerRe.FindStringSubmatch(title); match != nil {
+		matchedSeason, _ := strconv.Atoi(match[1])
+		matchedEpisode, _ := strconv.Atoi(match[2])
+		return matchedSeason == season && matchedEpisode == episode
+	}
+	if match := seasonRangeRe.FindStringSubmatch(title); match != nil {
+		start, _ := strconv.Atoi(match[1])
+		end, _ := strconv.Atoi(match[2])
+		return season >= start && season <= end
+	}
+	if match := seasonMarkerRe.FindStringSubmatch(title); match != nil {
+		matchedSeason, _ := strconv.Atoi(match[1])
+		return matchedSeason == season
+	}
+	return true
 }
 
 func extractInfoHash(magnet string) string {
@@ -97,6 +119,13 @@ func extractInfoHash(magnet string) string {
 func torrentIDOf(src string) string {
 	h := sha1.Sum([]byte(src))
 	return hex.EncodeToString(h[:])[:12]
+}
+
+func resultTorrentID(src string, meta tmdb.Meta, kind string) string {
+	if kind == "series" {
+		src = fmt.Sprintf("%s|S%02dE%02d", src, meta.Season, meta.Episode)
+	}
+	return torrentIDOf(src)
 }
 
 func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind string, c config.Config) []Result {
@@ -128,9 +157,15 @@ func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind st
 		log.Printf("[jackett] variant %q decode: %v", title, err)
 		return nil
 	}
+	debuglog.Printf("[jackett] variant query=%q kind=%q season=%d episode=%d returned %d releases", title, kind, meta.Season, meta.Episode, len(data.Results))
 	out := make([]Result, 0, len(data.Results))
 	for _, r := range data.Results {
 		if r.Seeders < c.MinSeeders {
+			debuglog.Printf("[jackett] discard %q: seeders %d below minimum %d", r.Title, r.Seeders, c.MinSeeders)
+			continue
+		}
+		if kind == "series" && !matchesSeriesRelease(r.Title, meta.Season, meta.Episode) {
+			debuglog.Printf("[jackett] discard %q: release season/episode marker does not match S%02dE%02d", r.Title, meta.Season, meta.Episode)
 			continue
 		}
 		ih := extractInfoHash(r.MagnetURI)
@@ -139,6 +174,7 @@ func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind st
 			src = r.MagnetURI
 		}
 		if src == "" {
+			debuglog.Printf("[jackett] discard %q: no torrent URL or magnet URI", r.Title)
 			continue
 		}
 		freeleech := r.DownloadVolumeFactor != nil && *r.DownloadVolumeFactor == 0
@@ -149,11 +185,12 @@ func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind st
 			SizeBytes:  r.Size,
 			Seeders:    r.Seeders,
 			InfoHash:   ih,
-			TorrentID:  torrentIDOf(src),
+			TorrentID:  resultTorrentID(src, meta, kind),
 			Freeleech:  freeleech,
 			Parsed:     parser.Parse(r.Title),
 		})
 	}
+	debuglog.Printf("[jackett] variant query=%q kept %d of %d releases", title, len(out), len(data.Results))
 	return out
 }
 
@@ -172,6 +209,7 @@ func Search(ctx context.Context, titles []string, meta tmdb.Meta, kind string, c
 			variants = append(variants, meta.IMDB)
 		}
 	}
+	debuglog.Printf("[jackett] search kind=%q season=%d episode=%d variants=%q", kind, meta.Season, meta.Episode, variants)
 
 	var wg sync.WaitGroup
 	results := make([][]Result, len(variants))
@@ -193,6 +231,11 @@ func Search(ctx context.Context, titles []string, meta tmdb.Meta, kind string, c
 			_, hashSeen := seenHashes[r.InfoHash]
 			_, urlSeen := seenURLs[r.TorrentURL]
 			if (r.InfoHash != "" && hashSeen) || (r.TorrentURL != "" && urlSeen) {
+				reason := "duplicate torrent URL"
+				if r.InfoHash != "" && hashSeen {
+					reason = "duplicate info hash"
+				}
+				debuglog.Printf("[jackett] discard %q: %s", r.TitleStr, reason)
 				continue
 			}
 			if r.InfoHash != "" {

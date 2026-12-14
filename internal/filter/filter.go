@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/lborruto/jackstream/internal/config"
+	"github.com/lborruto/jackstream/internal/debuglog"
 	"github.com/lborruto/jackstream/internal/parser"
 )
 
@@ -59,19 +60,24 @@ func Filter[T Filterable](items []T, c config.Config) []T {
 	for _, it := range items {
 		q := it.ParsedTitle().Quality
 		if maxQ != "" && rankOf(q) > rankOf(maxQ) {
+			debuglog.Printf("[filter] discard %q: quality %q exceeds maximum %q", it.Title(), q, maxQ)
 			continue
 		}
 		if minQ != "" && rankOf(q) < rankOf(minQ) {
+			debuglog.Printf("[filter] discard %q: quality %q is below minimum %q", it.Title(), q, minQ)
 			continue
 		}
 		size := it.Size()
 		if maxBytes > 0 && size > maxBytes {
+			debuglog.Printf("[filter] discard %q: size %d bytes exceeds maximum %d bytes", it.Title(), size, maxBytes)
 			continue
 		}
 		if minBytes > 0 && size < minBytes {
+			debuglog.Printf("[filter] discard %q: size %d bytes is below minimum %d bytes", it.Title(), size, minBytes)
 			continue
 		}
 		if blRe != nil && blRe.MatchString(it.Title()) {
+			debuglog.Printf("[filter] discard %q: title matches blacklist keywords %q", it.Title(), c.BlacklistKeywords)
 			continue
 		}
 		out = append(out, it)

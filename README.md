@@ -216,6 +216,7 @@ Most often because the container restarted (e.g. Komodo redeploy) and the in-mem
 | `HTTPS_CERT_PATH`          | _(unset)_         | Path to your own TLS certificate (PEM). Disables cert auto-refresh    |
 | `HTTPS_KEY_PATH`           | _(unset)_         | Path to your own TLS private key (PEM). Both paths must be set        |
 | `HTTPS_DISABLED`           | _(unset)_         | Set to `1` to disable the HTTPS listener                               |
+| `DEBUG`                    | _(unset)_         | Set to `1` to log why individual Jackett results are discarded         |
 
 ## Changelog
 

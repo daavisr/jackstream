@@ -12,6 +12,7 @@ import (
 
 	"github.com/lborruto/jackstream/internal/bt"
 	"github.com/lborruto/jackstream/internal/config"
+	"github.com/lborruto/jackstream/internal/debuglog"
 	"github.com/lborruto/jackstream/internal/filter"
 	"github.com/lborruto/jackstream/internal/jackett"
 	"github.com/lborruto/jackstream/internal/sorter"
@@ -156,6 +157,7 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 	raw := r.PathValue("config")
 	kind := r.PathValue("type")
 	idPath := strings.TrimSuffix(r.PathValue("id"), ".json")
+	debuglog.Printf("[server] stream request type=%q id=%q", kind, idPath)
 
 	cfg, err := config.Decode(raw)
 	if err == nil {
@@ -169,15 +171,21 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 
 	meta, err := tmdb.Resolve(r.Context(), idPath, cfg.TMDBAPIKey)
 	if err != nil {
+		debuglog.Printf("[server] stream request type=%q id=%q: TMDB resolve failed: %v", kind, idPath, err)
 		writeJSON(w, 200, map[string]any{"streams": []any{}})
 		return
 	}
 	titles := tmdb.TitleVariants(meta)
+	debuglog.Printf("[server] resolved type=%q id=%q season=%d episode=%d; searching titles=%q", kind, idPath, meta.Season, meta.Episode, titles)
 	results := jackett.Search(r.Context(), titles, meta, kind, cfg)
+	debuglog.Printf("[server] Jackett returned %d results for type=%q id=%q", len(results), kind, idPath)
 
 	filtered := filter.Filter(results, cfg)
 	sorted := sorter.Sort(filtered, cfg.PreferredLanguage)
 	if len(sorted) > cfg.MaxResults {
+		for _, rr := range sorted[cfg.MaxResults:] {
+			debuglog.Printf("[server] discard %q: result limit is %d", rr.TitleStr, cfg.MaxResults)
+		}
 		sorted = sorted[:cfg.MaxResults]
 	}
 
@@ -191,6 +199,9 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 			Seeders:     rr.Seeders,
 			InfoHash:    rr.InfoHash,
 			ParsedTitle: rr.Parsed,
+			Series:      kind == "series",
+			Season:      meta.Season,
+			Episode:     meta.Episode,
 		})
 		streams = append(streams, map[string]any{
 			"name":        streamName(rr),
