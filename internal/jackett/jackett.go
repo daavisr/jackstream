@@ -19,6 +19,7 @@ import (
 	"github.com/lborruto/jackstream/internal/config"
 	"github.com/lborruto/jackstream/internal/debuglog"
 	"github.com/lborruto/jackstream/internal/parser"
+	"github.com/lborruto/jackstream/internal/seriesmarker"
 	"github.com/lborruto/jackstream/internal/tmdb"
 )
 
@@ -54,9 +55,6 @@ type jackettResponse struct {
 var (
 	httpClient       = http.DefaultClient
 	btihRe           = regexp.MustCompile(`xt=urn:btih:([a-zA-Z0-9]+)`)
-	episodeMarkerRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})E(\d+)(?:$|[^0-9])`)
-	seasonRangeRe    = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})\s*-\s*S?(\d{1,2})(?:$|[^0-9])`)
-	seasonMarkerRe   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})(?:$|[^e0-9])`)
 )
 
 func requestTimeout() time.Duration {
@@ -91,21 +89,7 @@ func matchesSeriesRelease(title string, season, episode int) bool {
 	if season <= 0 || episode <= 0 {
 		return true
 	}
-	if match := episodeMarkerRe.FindStringSubmatch(title); match != nil {
-		matchedSeason, _ := strconv.Atoi(match[1])
-		matchedEpisode, _ := strconv.Atoi(match[2])
-		return matchedSeason == season && matchedEpisode == episode
-	}
-	if match := seasonRangeRe.FindStringSubmatch(title); match != nil {
-		start, _ := strconv.Atoi(match[1])
-		end, _ := strconv.Atoi(match[2])
-		return season >= start && season <= end
-	}
-	if match := seasonMarkerRe.FindStringSubmatch(title); match != nil {
-		matchedSeason, _ := strconv.Atoi(match[1])
-		return matchedSeason == season
-	}
-	return true
+	return seriesmarker.Parse(title).Matches(season, episode)
 }
 
 func extractInfoHash(magnet string) string {

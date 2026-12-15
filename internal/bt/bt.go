@@ -11,7 +11,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +19,8 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+	"github.com/lborruto/jackstream/internal/debuglog"
+	"github.com/lborruto/jackstream/internal/seriesmarker"
 	"github.com/lborruto/jackstream/internal/store"
 )
 
@@ -33,8 +34,6 @@ var videoExt = map[string]string{
 	".ts":   "video/mp2t",
 }
 
-var episodeFileMarkerRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])S(\d{1,2})E(\d+)(?:$|[^0-9])`)
-
 type activeEntry struct {
 	t          *torrent.Torrent
 	lastAccess time.Time
@@ -42,10 +41,11 @@ type activeEntry struct {
 }
 
 type Client struct {
-	mu      sync.Mutex
-	client  *torrent.Client
-	active  map[string]*activeEntry
-	dataDir string
+	mu          sync.Mutex
+	lifecycleMu sync.RWMutex
+	client      *torrent.Client
+	active      map[string]*activeEntry
+	dataDir     string
 }
 
 var (
@@ -99,9 +99,9 @@ func NewClient() (*Client, error) {
 }
 
 // dropLocked drops the torrent from the client and returns the on-disk root
-// path of its data ("" if unknown). Must be called with c.mu held; the caller
-// removes the entry from c.active and deletes the returned path AFTER
-// releasing the lock, so slow disk I/O never blocks stream requests.
+// path of its data ("" if unknown). Must be called with lifecycleMu and c.mu
+// held, in that order. The caller removes the entry from c.active and deletes
+// the returned path AFTER releasing both locks.
 func (c *Client) dropLocked(e *activeEntry) string {
 	// Capture the info name BEFORE Drop — after Drop, Info() may become nil.
 	var rootPath string
@@ -168,6 +168,9 @@ func (c *Client) addNewTorrent(ctx context.Context, meta store.TorrentMeta) (*to
 }
 
 func (c *Client) AddTorrent(ctx context.Context, torrentID string) (*torrent.Torrent, error) {
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
+
 	c.mu.Lock()
 	if e, ok := c.active[torrentID]; ok {
 		e.lastAccess = time.Now()
@@ -239,17 +242,7 @@ func pickVideoFile(t *torrent.Torrent, series bool, season, episode int) *torren
 }
 
 func matchesEpisodeFilename(name string, season, episode int) bool {
-	if season <= 0 || episode <= 0 {
-		return false
-	}
-	for _, match := range episodeFileMarkerRe.FindAllStringSubmatch(name, -1) {
-		matchedSeason, _ := strconv.Atoi(match[1])
-		matchedEpisode, _ := strconv.Atoi(match[2])
-		if matchedSeason == season && matchedEpisode == episode {
-			return true
-		}
-	}
-	return false
+	return seriesmarker.Parse(name).MatchesEpisodeFile(season, episode)
 }
 
 func mimeFor(name string) string {
@@ -290,6 +283,13 @@ func (c *Client) StreamFile(w http.ResponseWriter, r *http.Request, torrentID st
 
 	meta, _ := store.Get(torrentID)
 	file := pickVideoFile(t, meta.Series, meta.Season, meta.Episode)
+	if meta.Series {
+		if file == nil {
+			debuglog.Printf("[bt] no video file found for requested episode S%02dE%02d in torrent %s", meta.Season, meta.Episode, torrentID)
+		} else {
+			debuglog.Printf("[bt] selected episode file %q for S%02dE%02d", file.DisplayPath(), meta.Season, meta.Episode)
+		}
+	}
 	if file == nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusNotFound)
@@ -336,6 +336,7 @@ func (c *Client) Cleanup(maxConcurrent int) {
 	idle := idleTimeout()
 	var doomed []string
 
+	c.lifecycleMu.Lock()
 	c.mu.Lock()
 	now := time.Now()
 	for id, e := range c.active {
@@ -365,11 +366,13 @@ func (c *Client) Cleanup(maxConcurrent int) {
 		}
 	}
 	c.mu.Unlock()
+	c.lifecycleMu.Unlock()
 
 	removePaths(doomed)
 }
 
 func (c *Client) Shutdown() {
+	c.lifecycleMu.Lock()
 	c.mu.Lock()
 	for id, e := range c.active {
 		c.dropLocked(e)
@@ -380,6 +383,7 @@ func (c *Client) Shutdown() {
 		c.client = nil
 	}
 	c.mu.Unlock()
+	c.lifecycleMu.Unlock()
 
 	// Wiping the whole data dir covers every torrent's files, including
 	// orphans from fetch-fail paths.
