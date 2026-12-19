@@ -11,6 +11,7 @@ services:
     volumes:
       - jackett-config:/config
       - jackett-downloads:/downloads
+      - ./jackett/cardigann/definitions/fanoin.yml:/app/Jackett/Definitions/fanoin.yml:ro
       
   jackstream:
     image: ghcr.io/lborruto/jackstream:latest

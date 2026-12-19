@@ -40,6 +40,12 @@ type activeEntry struct {
 	readers    int
 }
 
+type MediaFile struct {
+	Index int
+	Path  string
+	Size  int64
+}
+
 type Client struct {
 	mu          sync.Mutex
 	lifecycleMu sync.RWMutex
@@ -170,7 +176,10 @@ func (c *Client) addNewTorrent(ctx context.Context, meta store.TorrentMeta) (*to
 func (c *Client) AddTorrent(ctx context.Context, torrentID string) (*torrent.Torrent, error) {
 	c.lifecycleMu.RLock()
 	defer c.lifecycleMu.RUnlock()
+	return c.addTorrent(ctx, torrentID)
+}
 
+func (c *Client) addTorrent(ctx context.Context, torrentID string) (*torrent.Torrent, error) {
 	c.mu.Lock()
 	if e, ok := c.active[torrentID]; ok {
 		e.lastAccess = time.Now()
@@ -205,6 +214,39 @@ func (c *Client) AddTorrent(ctx context.Context, torrentID string) (*torrent.Tor
 	c.active[torrentID] = &activeEntry{t: t, lastAccess: time.Now()}
 	c.mu.Unlock()
 	return t, nil
+}
+
+func (c *Client) ListCatalogVideoFiles(ctx context.Context, torrentID string) ([]MediaFile, error) {
+	return c.listVideoFiles(ctx, torrentID, "catalog")
+}
+
+func (c *Client) listVideoFiles(ctx context.Context, torrentID, purpose string) ([]MediaFile, error) {
+	c.lifecycleMu.RLock()
+	defer c.lifecycleMu.RUnlock()
+	t, err := c.addTorrent(ctx, torrentID)
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case <-t.GotInfo():
+	case <-time.After(streamReadyTimeout()):
+		return nil, errors.New("torrent_info_timeout")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	var files []MediaFile
+	allFiles := t.Files()
+	for index, f := range allFiles {
+		filePath := f.DisplayPath()
+		if _, ok := videoExt[strings.ToLower(path.Ext(filePath))]; ok {
+			debuglog.Printf("[bt] %s file listing torrent=%q file_index=%d path=%q size=%d decision=include_video", purpose, torrentID, index, filePath, f.Length())
+			files = append(files, MediaFile{Index: index, Path: filePath, Size: f.Length()})
+		} else {
+			debuglog.Printf("[bt] %s file listing torrent=%q file_index=%d path=%q size=%d decision=exclude_unsupported_extension", purpose, torrentID, index, filePath, f.Length())
+		}
+	}
+	debuglog.Printf("[bt] %s file listing complete torrent=%q total_files=%d video_files=%d", purpose, torrentID, len(allFiles), len(files))
+	return files, nil
 }
 
 func pickVideoFile(t *torrent.Torrent, series bool, season, episode int) *torrent.File {
@@ -252,7 +294,7 @@ func mimeFor(name string) string {
 	return "video/x-matroska"
 }
 
-func (c *Client) StreamFile(w http.ResponseWriter, r *http.Request, torrentID string) error {
+func (c *Client) StreamFile(w http.ResponseWriter, r *http.Request, torrentID string, fileIndex int) error {
 	t, err := c.AddTorrent(r.Context(), torrentID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -283,6 +325,17 @@ func (c *Client) StreamFile(w http.ResponseWriter, r *http.Request, torrentID st
 
 	meta, _ := store.Get(torrentID)
 	file := pickVideoFile(t, meta.Series, meta.Season, meta.Episode)
+	if fileIndex > 0 {
+		file = nil
+		index := fileIndex - 1
+		files := t.Files()
+		if index < len(files) {
+			candidate := files[index]
+			if _, ok := videoExt[strings.ToLower(path.Ext(candidate.DisplayPath()))]; ok {
+				file = candidate
+			}
+		}
+	}
 	if meta.Series {
 		if file == nil {
 			debuglog.Printf("[bt] no video file found for requested episode S%02dE%02d in torrent %s", meta.Season, meta.Episode, torrentID)

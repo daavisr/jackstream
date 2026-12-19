@@ -1,10 +1,12 @@
 package jackett
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"log"
 	"net/http"
@@ -30,9 +32,32 @@ type Result struct {
 	SizeBytes   int64
 	Seeders     int
 	InfoHash    string
+	IMDB        string
 	TorrentID   string
 	Freeleech   bool
 	Parsed      parser.Parsed
+}
+
+type imdbID string
+
+func (id *imdbID) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	switch value := value.(type) {
+	case nil:
+		*id = ""
+	case string:
+		*id = imdbID(value)
+	case json.Number:
+		*id = imdbID(value.String())
+	default:
+		return fmt.Errorf("IMDb ID must be a string or number")
+	}
+	return nil
 }
 
 // Implement sorter.Sortable + filter.Filterable.
@@ -46,15 +71,38 @@ type jackettResponse struct {
 		Title               string   `json:"Title"`
 		Link                string   `json:"Link"`
 		MagnetURI           string   `json:"MagnetUri"`
+		IMDB                imdbID   `json:"Imdb"`
 		Size                int64    `json:"Size"`
 		Seeders             int      `json:"Seeders"`
 		DownloadVolumeFactor *float64 `json:"DownloadVolumeFactor"`
 	} `json:"Results"`
 }
 
+type torznabResponse struct {
+	Channel struct {
+		Items []torznabItem `xml:"item"`
+	} `xml:"channel"`
+}
+
+type torznabItem struct {
+	Title     string `xml:"title"`
+	Link      string `xml:"link"`
+	Size      int64  `xml:"size"`
+	Enclosure struct {
+		URL    string `xml:"url,attr"`
+		Length int64  `xml:"length,attr"`
+	} `xml:"enclosure"`
+	Attrs []struct {
+		Name  string `xml:"name,attr"`
+		Value string `xml:"value,attr"`
+	} `xml:"attr"`
+}
+
 var (
 	httpClient       = http.DefaultClient
 	btihRe           = regexp.MustCompile(`xt=urn:btih:([a-zA-Z0-9]+)`)
+	imdbIDRe         = regexp.MustCompile(`(?i)^tt\d+$`)
+	imdbDigitsRe     = regexp.MustCompile(`^\d+$`)
 )
 
 func requestTimeout() time.Duration {
@@ -113,15 +161,26 @@ func resultTorrentID(src string, meta tmdb.Meta, kind string) string {
 }
 
 func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind string, c config.Config) []Result {
+	return searchOneVariantInCategories(ctx, title, meta, kind, c, categoriesByKind[kind])
+}
+
+func searchOneVariantInCategories(ctx context.Context, title string, meta tmdb.Meta, kind string, c config.Config, categories []string) []Result {
+	return searchOneVariantOnIndexer(ctx, title, meta, kind, c, "all", categories, nil)
+}
+
+func searchOneVariantOnIndexer(ctx context.Context, title string, meta tmdb.Meta, kind string, c config.Config, indexer string, categories, trackers []string) []Result {
 	q := buildQuery(title, meta, kind)
 	base := strings.TrimRight(c.JackettURL, "/")
 	params := url.Values{}
 	params.Set("apikey", c.JackettAPIKey)
 	params.Set("Query", q)
-	for _, cat := range categoriesByKind[kind] {
+	for _, cat := range categories {
 		params.Add("Category[]", cat)
 	}
-	u := base + "/api/v2.0/indexers/all/results?" + params.Encode()
+	for _, tracker := range trackers {
+		params.Add("Tracker[]", tracker)
+	}
+	u := base + "/api/v2.0/indexers/" + url.PathEscape(indexer) + "/results?" + params.Encode()
 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout())
 	defer cancel()
@@ -169,12 +228,120 @@ func searchOneVariant(ctx context.Context, title string, meta tmdb.Meta, kind st
 			SizeBytes:  r.Size,
 			Seeders:    r.Seeders,
 			InfoHash:   ih,
+			IMDB:       string(r.IMDB),
 			TorrentID:  resultTorrentID(src, meta, kind),
 			Freeleech:  freeleech,
 			Parsed:     parser.Parse(r.Title),
 		})
 	}
 	debuglog.Printf("[jackett] variant query=%q kept %d of %d releases", title, len(out), len(data.Results))
+	return out
+}
+
+func SearchCategoryPage(ctx context.Context, query, category, kind string, page int, c config.Config) ([]Result, error) {
+	base := strings.TrimRight(c.JackettURL, "/")
+	params := url.Values{}
+	params.Set("apikey", c.JackettAPIKey)
+	params.Set("t", "search")
+	query = strings.TrimSpace(query)
+	if query == "" {
+		query = "page" + strconv.Itoa(max(page, 0))
+	}
+	params.Set("q", query)
+	params.Set("cat", category)
+	params.Set("limit", "50")
+	u := base + "/api/v2.0/indexers/fanoin/results/torznab/api?" + params.Encode()
+	debuglog.Printf("[jackett] FANO Torznab request category=%s query=%q page=%d", category, query, max(page, 0))
+
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("create catalog request: %w", err)
+	}
+	res, err := httpClient.Do(req)
+	if err != nil {
+		log.Printf("[jackett] catalog page %d failed: %v", page, err)
+		return nil, fmt.Errorf("request catalog page %d: %w", page, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= http.StatusMultipleChoices {
+		log.Printf("[jackett] catalog page %d -> HTTP %d", page, res.StatusCode)
+		return nil, fmt.Errorf("catalog page %d returned HTTP %d", page, res.StatusCode)
+	}
+	var data torznabResponse
+	if err := xml.NewDecoder(res.Body).Decode(&data); err != nil {
+		log.Printf("[jackett] catalog page %d XML decode: %v", page, err)
+		return nil, fmt.Errorf("decode catalog page %d: %w", page, err)
+	}
+	results := parseTorznabResults(data.Channel.Items, kind, c.MinSeeders)
+	debuglog.Printf("[jackett] FANO Torznab page=%d returned %d results", page, len(results))
+	return results, nil
+}
+
+func torznabAttrValue(item torznabItem, name string) string {
+	for _, attr := range item.Attrs {
+		if strings.EqualFold(attr.Name, name) {
+			return attr.Value
+		}
+	}
+	return ""
+}
+
+func normalizeIMDBID(value string) string {
+	value = strings.TrimSpace(value)
+	if imdbIDRe.MatchString(value) {
+		return value
+	}
+	if imdbDigitsRe.MatchString(value) {
+		return "tt" + value
+	}
+	return ""
+}
+
+func parseTorznabResults(items []torznabItem, kind string, minSeeders int) []Result {
+	out := make([]Result, 0, len(items))
+	for _, item := range items {
+		magnet := torznabAttrValue(item, "magneturl")
+		src := item.Link
+		if src == "" {
+			src = item.Enclosure.URL
+		}
+		if src == "" {
+			src = magnet
+		}
+		if src == "" {
+			debuglog.Printf("[jackett] discard %q: no torrent URL or magnet URI", item.Title)
+			continue
+		}
+		size := item.Size
+		if size == 0 {
+			size = item.Enclosure.Length
+		}
+		seeders, _ := strconv.Atoi(torznabAttrValue(item, "seeders"))
+		if seeders < minSeeders {
+			debuglog.Printf("[jackett] discard %q: seeders %d below minimum %d", item.Title, seeders, minSeeders)
+			continue
+		}
+		var downloadVolumeFactor *float64
+		if value := torznabAttrValue(item, "downloadvolumefactor"); value != "" {
+			if factor, err := strconv.ParseFloat(value, 64); err == nil {
+				downloadVolumeFactor = &factor
+			}
+		}
+		out = append(out, Result{
+			TitleStr:   item.Title,
+			TorrentURL: item.Link,
+			MagnetURI:  magnet,
+			SizeBytes:  size,
+			Seeders:    seeders,
+			InfoHash:   extractInfoHash(magnet),
+			IMDB:       normalizeIMDBID(torznabAttrValue(item, "imdbid")),
+			TorrentID:  resultTorrentID(src, tmdb.Meta{}, kind),
+			Freeleech:  downloadVolumeFactor != nil && *downloadVolumeFactor == 0,
+			Parsed:     parser.Parse(item.Title),
+		})
+	}
 	return out
 }
 

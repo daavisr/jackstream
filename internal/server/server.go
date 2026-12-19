@@ -2,11 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,12 +22,13 @@ import (
 	"github.com/lborruto/jackstream/internal/debuglog"
 	"github.com/lborruto/jackstream/internal/filter"
 	"github.com/lborruto/jackstream/internal/jackett"
+	"github.com/lborruto/jackstream/internal/seriesmarker"
 	"github.com/lborruto/jackstream/internal/sorter"
 	"github.com/lborruto/jackstream/internal/store"
 	"github.com/lborruto/jackstream/internal/tmdb"
 )
 
-const Version = "1.2.0"
+const Version = "1.2.7"
 
 // configure.html is copied from ../../public/configure.html so that
 // //go:embed can consume it (embed does not follow symlinks). Regenerate with:
@@ -34,12 +42,29 @@ type Manifest struct {
 	Version       string          `json:"version"`
 	Name          string          `json:"name"`
 	Description   string          `json:"description"`
-	Resources     []string        `json:"resources"`
+	Resources     []any           `json:"resources"`
 	Types         []string        `json:"types"`
 	IDPrefixes    []string        `json:"idPrefixes"`
 	BehaviorHints map[string]bool `json:"behaviorHints"`
-	Catalogs      []any           `json:"catalogs"`
+	Catalogs      []Catalog       `json:"catalogs"`
 }
+
+type Catalog struct {
+	Type  string      `json:"type"`
+	ID    string      `json:"id"`
+	Name  string      `json:"name"`
+	Extra []ExtraProp `json:"extra,omitempty"`
+}
+
+type ExtraProp struct {
+	Name       string `json:"name"`
+	IsRequired bool   `json:"isRequired"`
+}
+
+const catalogItemIDPrefix = "jackstream_"
+
+var catalogIMDBIDPattern = regexp.MustCompile(`^tt\d+$`)
+var catalogYearRangePattern = regexp.MustCompile(`\d{4}\s*[-–—]\s*\d{4}`)
 
 func baseManifest() Manifest {
 	return Manifest{
@@ -47,14 +72,25 @@ func baseManifest() Manifest {
 		Version:     Version,
 		Name:        "jackstream",
 		Description: "Stream torrents from your Jackett instance directly in Stremio. Self-hosted, no debrid required.",
-		Resources:   []string{"stream"},
+		Resources: []any{
+			"catalog",
+			map[string]any{
+				"name":       "meta",
+				"types":      []string{"movie", "series"},
+				"idPrefixes": []string{catalogItemIDPrefix},
+			},
+			"stream",
+		},
 		Types:       []string{"movie", "series"},
-		IDPrefixes:  []string{"tt"},
+		IDPrefixes:  []string{"tt", catalogItemIDPrefix},
 		BehaviorHints: map[string]bool{
 			"configurable":          true,
 			"configurationRequired": true,
 		},
-		Catalogs: []any{},
+		Catalogs: []Catalog{
+			{Type: "movie", ID: "latvian_movies", Name: "Content in Latvian", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
+			{Type: "series", ID: "latvian_series", Name: "Content in Latvian", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
+		},
 	}
 }
 
@@ -72,6 +108,17 @@ type Server struct {
 	// Written per-request from the incoming config, read concurrently by the
 	// cleanup goroutine — hence atomic.
 	maxConcur atomic.Int32
+
+	catalogPagesMu  sync.Mutex
+	catalogPages    map[[32]byte]*catalogPageProgress
+	catalogGroupsMu sync.Mutex
+}
+
+type catalogPageProgress struct {
+	mu          sync.Mutex
+	nextPage    int
+	lastSkip    int
+	hasLastSkip bool
 }
 
 func New(c *bt.Client) *Server {
@@ -88,6 +135,90 @@ func (s *Server) SetMaxConcurrent(n int) {
 
 func (s *Server) MaxConcurrent() int { return int(s.maxConcur.Load()) }
 
+func (s *Server) catalogPageState(key [32]byte) *catalogPageProgress {
+	s.catalogPagesMu.Lock()
+	defer s.catalogPagesMu.Unlock()
+	if s.catalogPages == nil {
+		s.catalogPages = make(map[[32]byte]*catalogPageProgress)
+	}
+	state := s.catalogPages[key]
+	if state == nil {
+		state = &catalogPageProgress{}
+		s.catalogPages[key] = state
+	}
+	return state
+}
+
+func catalogGroupKey(raw, kind, imdbID, torrentID string) string {
+	identity := "torrent:" + torrentID
+	if catalogIMDBIDPattern.MatchString(imdbID) {
+		identity = "imdb:" + imdbID
+	}
+	key := sha256.Sum256([]byte(raw + "\x00" + kind + "\x00" + identity))
+	return fmt.Sprintf("catalog_group_%x", key)
+}
+
+func catalogIsMultiVideoCollection(title string) bool {
+	if !catalogYearRangePattern.MatchString(title) {
+		return false
+	}
+	title = strings.ToLower(title)
+	return strings.Contains(title, "collection") ||
+		strings.Contains(title, "kolekcija") ||
+		strings.Contains(title, "paka")
+}
+
+func (s *Server) addCatalogGroupTorrents(groupKey, kind, name string, torrentIDs []string) store.TorrentMeta {
+	s.catalogGroupsMu.Lock()
+	defer s.catalogGroupsMu.Unlock()
+
+	meta := store.TorrentMeta{
+		CatalogItem: true,
+		CatalogType: kind,
+		CatalogName: name,
+	}
+	if existing, ok := store.Get(groupKey); ok && existing.CatalogItem && existing.CatalogType == kind {
+		meta = existing
+		meta.CatalogTorrents = append([]string(nil), existing.CatalogTorrents...)
+		if meta.CatalogName == "" {
+			meta.CatalogName = name
+		}
+	}
+	seen := make(map[string]struct{}, len(meta.CatalogTorrents)+len(torrentIDs))
+	for _, id := range meta.CatalogTorrents {
+		seen[id] = struct{}{}
+	}
+	added := false
+	for _, id := range torrentIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		meta.CatalogTorrents = append(meta.CatalogTorrents, id)
+		seen[id] = struct{}{}
+		added = true
+	}
+	if added {
+		meta.CatalogEpisodes = nil
+		meta.CatalogEpisodesLoaded = false
+	}
+	store.Set(groupKey, meta)
+	meta.CatalogTorrents = append([]string(nil), meta.CatalogTorrents...)
+	meta.CatalogEpisodes = append([]store.CatalogEpisode(nil), meta.CatalogEpisodes...)
+	return meta
+}
+
+func (s *Server) setCatalogGroupEpisodes(groupKey string, episodes []store.CatalogEpisode, loaded bool) {
+	s.catalogGroupsMu.Lock()
+	defer s.catalogGroupsMu.Unlock()
+	meta, ok := store.Get(groupKey)
+	if !ok || !meta.CatalogItem {
+		return
+	}
+	meta.CatalogEpisodes = append([]store.CatalogEpisode(nil), episodes...)
+	meta.CatalogEpisodesLoaded = loaded
+	store.Set(groupKey, meta)
+}
+
 func (s *Server) BuildHandler() http.Handler {
 	// The "stream list" route `/{config}/stream/{type}/{id...}` and the
 	// "stream file" route `/stream/{config}/{torrentID}/{fileIdx}` overlap
@@ -99,6 +230,8 @@ func (s *Server) BuildHandler() http.Handler {
 	addon.HandleFunc("GET /health", s.handleHealth)
 	addon.HandleFunc("GET /manifest.json", s.handleManifestRoot)
 	addon.HandleFunc("GET /{config}/manifest.json", s.handleManifestConfigured)
+	addon.HandleFunc("GET /{config}/catalog/{type}/{id...}", s.handleCatalog)
+	addon.HandleFunc("GET /{config}/meta/{type}/{id...}", s.handleMeta)
 	addon.HandleFunc("GET /{config}/stream/{type}/{id...}", s.handleStreamList)
 	addon.HandleFunc("GET /api/test-jackett", s.handleTestJackett)
 	addon.HandleFunc("GET /api/test-tmdb", s.handleTestTMDB)
@@ -153,6 +286,543 @@ func (s *Server) handleManifestConfigured(w http.ResponseWriter, r *http.Request
 	writeJSON(w, 200, configuredManifest())
 }
 
+func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	raw := r.PathValue("config")
+	decoded, err := config.Decode(raw)
+	if err == nil {
+		_, err = config.Validate(decoded)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_config", "detail": err.Error()})
+		return
+	}
+
+	kind := r.PathValue("type")
+	id := strings.TrimSuffix(r.PathValue("id"), ".json")
+	if !strings.HasPrefix(id, catalogItemIDPrefix) {
+		writeJSON(w, http.StatusOK, map[string]any{"meta": nil})
+		return
+	}
+	groupID := strings.TrimPrefix(id, catalogItemIDPrefix)
+	group, ok := store.Get(groupID)
+	if !ok || !group.CatalogItem || group.CatalogType != kind {
+		debuglog.Printf("[catalog] meta not found for type=%q id=%q", kind, id)
+		writeJSON(w, http.StatusOK, map[string]any{"meta": nil})
+		return
+	}
+
+	meta := map[string]any{
+		"id":          id,
+		"type":        kind,
+		"name":        group.CatalogName,
+		"description": fmt.Sprintf("%d torrents", len(group.CatalogTorrents)),
+		"releaseInfo": "Latvian",
+	}
+	if kind == "series" {
+		meta["videos"] = catalogEpisodeVideos(id, group.CatalogEpisodes)
+	}
+	debuglog.Printf("[catalog] returning meta type=%q id=%q episodes=%d", kind, id, len(group.CatalogEpisodes))
+	writeJSON(w, http.StatusOK, map[string]any{"meta": meta})
+}
+
+func (s *Server) loadCatalogEpisodes(ctx context.Context, group store.TorrentMeta, maxConcurrent int) ([]store.CatalogEpisode, bool) {
+	debuglog.Printf("[catalog] discovering selectable episodes without IMDb ID: title=%q torrents=%d", group.CatalogName, len(group.CatalogTorrents))
+	type torrentFiles struct {
+		title string
+		files []bt.MediaFile
+		err   error
+	}
+	lists := make([]torrentFiles, len(group.CatalogTorrents))
+	if len(lists) == 0 {
+		return []store.CatalogEpisode{}, true
+	}
+	workerCount := min(maxConcurrent, len(lists))
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for i := 0; i < workerCount; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				torrentID := group.CatalogTorrents[index]
+				meta, ok := store.Get(torrentID)
+				if !ok {
+					lists[index].err = fmt.Errorf("torrent metadata expired")
+					debuglog.Printf("[catalog] cannot discover files for torrent %q: metadata expired", torrentID)
+					continue
+				}
+				lists[index].title = meta.CatalogName
+				lists[index].files, lists[index].err = s.bt.ListCatalogVideoFiles(ctx, torrentID)
+			}
+		}()
+	}
+	for i := range lists {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+
+	complete := true
+	var episodes []store.CatalogEpisode
+	var unmarked []store.CatalogEpisode
+	used := make(map[int]map[int]bool)
+	for i, list := range lists {
+		if list.err != nil {
+			complete = false
+			debuglog.Printf("[server] failed listing catalog torrent %q episodes: %v", group.CatalogTorrents[i], list.err)
+			continue
+		}
+		title := list.title
+		if title == "" {
+			title = group.CatalogName
+		}
+		releaseSeason, releaseEpisode := catalogEpisodeNumbers(title, "")
+		debuglog.Printf("[catalog] torrent=%q release=%q returned %d video files; release markers season=%d episode=%d", group.CatalogTorrents[i], title, len(list.files), releaseSeason, releaseEpisode)
+		if len(list.files) == 0 {
+			debuglog.Printf("[catalog] torrent=%q has no supported video files to consider as episodes", group.CatalogTorrents[i])
+		}
+		releaseEpisodeAssigned := false
+		for _, file := range list.files {
+			season, episode := catalogEpisodeNumbers("", file.Path)
+			seasonSource := "file"
+			if season == 1 && len(seriesmarker.Parse(file.Path).Seasons) == 0 {
+				season = releaseSeason
+				seasonSource = "release/default"
+				if releaseSeason != 1 || len(seriesmarker.Parse(title).Seasons) > 0 {
+					seasonSource = "release"
+				}
+			}
+			episodeSource := "file"
+			if episode == 0 && releaseEpisode > 0 && !releaseEpisodeAssigned {
+				episode = releaseEpisode
+				releaseEpisodeAssigned = true
+				episodeSource = "release"
+			}
+			if episode == releaseEpisode && releaseEpisode > 0 {
+				releaseEpisodeAssigned = true
+			}
+			if episode == 0 {
+				episodeSource = "unmarked"
+			}
+			entry := store.CatalogEpisode{
+				Season:    season,
+				Episode:   episode,
+				TorrentID: group.CatalogTorrents[i],
+				FileIndex: file.Index,
+				Title:     path.Base(file.Path),
+				Size:      file.Size,
+			}
+			debuglog.Printf("[catalog] candidate torrent=%q file_index=%d path=%q size=%d inferred_episode=S%02dE%02d season_source=%s episode_source=%s", entry.TorrentID, entry.FileIndex, file.Path, file.Size, season, episode, seasonSource, episodeSource)
+			if episode == 0 {
+				debuglog.Printf("[catalog] file %q has no episode marker; queueing for an unused episode number in season %d", file.Path, season)
+				unmarked = append(unmarked, entry)
+				continue
+			}
+			episodes = append(episodes, entry)
+			if used[season] == nil {
+				used[season] = make(map[int]bool)
+			}
+			used[season][episode] = true
+		}
+	}
+	for _, entry := range unmarked {
+		if used[entry.Season] == nil {
+			used[entry.Season] = make(map[int]bool)
+		}
+		episode := 1
+		for used[entry.Season][episode] {
+			episode++
+		}
+		entry.Episode = episode
+		debuglog.Printf("[catalog] assigning unmarked file torrent=%q file_index=%d title=%q to unused episode S%02dE%02d", entry.TorrentID, entry.FileIndex, entry.Title, entry.Season, episode)
+		used[entry.Season][episode] = true
+		episodes = append(episodes, entry)
+	}
+	sort.Slice(episodes, func(i, j int) bool {
+		if episodes[i].Season != episodes[j].Season {
+			return episodes[i].Season < episodes[j].Season
+		}
+		if episodes[i].Episode != episodes[j].Episode {
+			return episodes[i].Episode < episodes[j].Episode
+		}
+		if episodes[i].TorrentID != episodes[j].TorrentID {
+			return episodes[i].TorrentID < episodes[j].TorrentID
+		}
+		return episodes[i].FileIndex < episodes[j].FileIndex
+	})
+	debuglog.Printf("[catalog] episode discovery complete: title=%q episodes=%d complete=%t", group.CatalogName, len(episodes), complete)
+	return episodes, complete
+}
+
+func catalogEpisodeNumbers(releaseTitle, filePath string) (int, int) {
+	fileNameMarkers := seriesmarker.Parse(path.Base(filePath))
+	fileMarkers := seriesmarker.Parse(filePath)
+	releaseMarkers := seriesmarker.Parse(releaseTitle)
+	season := firstMarker(fileNameMarkers.Seasons)
+	if season == 0 {
+		season = firstMarker(fileMarkers.Seasons)
+	}
+	if season == 0 {
+		season = firstMarker(releaseMarkers.Seasons)
+	}
+	if season == 0 {
+		season = 1
+	}
+	episode := catalogFileEpisodeNumber(filePath, fileNameMarkers)
+	if episode == 0 {
+		episode = firstMarker(releaseMarkers.Episodes)
+	}
+	return season, episode
+}
+
+func catalogFileEpisodeNumber(filePath string, fileNameMarkers seriesmarker.Markers) int {
+	if episode := firstMarker(fileNameMarkers.Episodes); episode > 0 {
+		return episode
+	}
+	for parent := path.Dir(filePath); parent != "." && parent != "/"; parent = path.Dir(parent) {
+		for _, marker := range seriesmarker.Parse(path.Base(parent)).Episodes {
+			if marker.Start == marker.End {
+				return marker.Start
+			}
+		}
+	}
+	return 0
+}
+
+func firstMarker(ranges []seriesmarker.NumberRange) int {
+	if len(ranges) == 0 {
+		return 0
+	}
+	return ranges[0].Start
+}
+
+func catalogEpisodeVideos(itemID string, episodes []store.CatalogEpisode) []map[string]any {
+	videos := make([]map[string]any, 0, len(episodes))
+	seen := make(map[[2]int]struct{}, len(episodes))
+	for _, episode := range episodes {
+		key := [2]int{episode.Season, episode.Episode}
+		if _, ok := seen[key]; ok {
+			debuglog.Printf("[catalog] omitting duplicate selectable episode S%02dE%02d from torrent=%q file_index=%d title=%q; another file already represents this episode", episode.Season, episode.Episode, episode.TorrentID, episode.FileIndex, episode.Title)
+			continue
+		}
+		seen[key] = struct{}{}
+		debuglog.Printf("[catalog] exposing selectable episode S%02dE%02d from torrent=%q file_index=%d title=%q", episode.Season, episode.Episode, episode.TorrentID, episode.FileIndex, episode.Title)
+		videos = append(videos, map[string]any{
+			"id":      fmt.Sprintf("%s:%d:%d", itemID, episode.Season, episode.Episode),
+			"title":   episode.Title,
+			"season":  episode.Season,
+			"episode": episode.Episode,
+		})
+	}
+	return videos
+}
+
+func catalogRequestParams(r *http.Request, catalogID string) (url.Values, error) {
+	params := url.Values{}
+	// Stremio serializes catalog extras into the path before the .json suffix.
+	path := r.URL.EscapedPath()
+	route := "/catalog/" + r.PathValue("type") + "/" + catalogID + "/"
+	if index := strings.LastIndex(path, route); index >= 0 {
+		extraPath := strings.TrimSuffix(path[index+len(route):], ".json")
+		if extraPath != "" {
+			extra, err := url.ParseQuery(extraPath)
+			if err != nil {
+				return nil, fmt.Errorf("parse catalog path extras: %w", err)
+			}
+			params = extra
+		}
+	}
+	for key, values := range r.URL.Query() {
+		if _, exists := params[key]; !exists {
+			params[key] = values
+		}
+	}
+	return params, nil
+}
+
+func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
+	raw := r.PathValue("config")
+	kind := r.PathValue("type")
+	cfg, err := config.Decode(raw)
+	if err == nil {
+		cfg, err = config.Validate(cfg)
+	}
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "invalid_config", "detail": err.Error()})
+		return
+	}
+	catalogs := map[string]struct {
+		id       string
+		category string
+	}{
+		"movie":  {id: "latvian_movies", category: "100024"},
+		"series": {id: "latvian_series", category: "100025"},
+	}
+	catalog, ok := catalogs[kind]
+	if !ok {
+		writeJSON(w, 200, map[string]any{"metas": []any{}})
+		return
+	}
+	params, err := catalogRequestParams(r, catalog.id)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_catalog_extras", "detail": err.Error()})
+		return
+	}
+	s.SetMaxConcurrent(cfg.MaxConcurrentTorrents)
+	query := strings.TrimSpace(params.Get("search"))
+	if query == "" {
+		query = strings.TrimSpace(params.Get("query"))
+	}
+	if query == "" {
+		query = strings.TrimSpace(params.Get("q"))
+	}
+	stateKey := sha256.Sum256([]byte(raw + "\x00" + kind + "\x00" + query))
+	pageState := s.catalogPageState(stateKey)
+	pageState.mu.Lock()
+	skipValues, hasSkip := params["skip"]
+	skip := ""
+	if hasSkip && len(skipValues) > 0 {
+		skip = strings.TrimSpace(skipValues[0])
+	}
+	searching := query != ""
+	skipOffset, skipErr := strconv.Atoi(skip)
+	skipReset := hasSkip && (skip == "" || (skipErr == nil && (skipOffset == 0 || (pageState.hasLastSkip && skipOffset < pageState.lastSkip))))
+	if searching || skipReset {
+		pageState.nextPage = 0
+	}
+	if hasSkip && skipErr == nil {
+		pageState.lastSkip = skipOffset
+		pageState.hasLastSkip = true
+	}
+	page := pageState.nextPage
+	debuglog.Printf("[catalog] request type=%q query=%q skip=%q page=%d category=%s", kind, query, skip, page, catalog.category)
+	results, err := jackett.SearchCategoryPage(r.Context(), query, catalog.category, kind, page, cfg)
+	if err != nil {
+		pageState.mu.Unlock()
+		debuglog.Printf("[catalog] Jackett request failed for type=%q page=%d: %v", kind, page, err)
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "catalog_search_failed"})
+		return
+	}
+	debuglog.Printf("[catalog] Jackett returned %d results for type=%q page=%d", len(results), kind, page)
+	if len(results) == 0 {
+		pageState.nextPage = 0
+		pageState.mu.Unlock()
+		debuglog.Printf("[catalog] no results; reset to page 0 for type=%q", kind)
+		writeJSON(w, 200, map[string]any{"metas": []any{}})
+		return
+	}
+	if searching {
+		pageState.nextPage = 0
+	} else {
+		pageState.nextPage++
+	}
+	pageState.mu.Unlock()
+
+	filtered := filter.Filter(results, cfg)
+	sorted := sorter.Sort(filtered, cfg.PreferredLanguage)
+	if len(sorted) == 0 {
+		pageState.mu.Lock()
+		pageState.nextPage = 0
+		pageState.mu.Unlock()
+		debuglog.Printf("[catalog] no results after filtering for type=%q page=%d", kind, page)
+		writeJSON(w, 200, map[string]any{"metas": []any{}})
+		return
+	}
+	type catalogGroup struct {
+		key     string
+		imdbID  string
+		results []jackett.Result
+	}
+	groups := make([]catalogGroup, 0, len(sorted))
+	groupIndices := make(map[string]int, len(sorted))
+	for _, result := range sorted {
+		imdbID := result.IMDB
+		if kind == "movie" && catalogIsMultiVideoCollection(result.TitleStr) {
+			debuglog.Printf("[catalog] treating collection torrent %q as multi-video despite IMDb ID %q", result.TitleStr, imdbID)
+			imdbID = ""
+		}
+		groupKey := catalogGroupKey(raw, kind, imdbID, result.TorrentID)
+		index, ok := groupIndices[groupKey]
+		if !ok {
+			index = len(groups)
+			groupIndices[groupKey] = index
+			groups = append(groups, catalogGroup{key: groupKey, imdbID: imdbID})
+		}
+		groups[index].results = append(groups[index].results, result)
+	}
+
+	metas := make([]map[string]any, 0, len(groups))
+	for _, group := range groups {
+		first := group.results[0]
+		if catalogIMDBIDPattern.MatchString(group.imdbID) {
+			metas = append(metas, map[string]any{
+				"id":          group.imdbID,
+				"type":        kind,
+				"name":        first.TitleStr,
+				"description": streamDescription(first),
+				"releaseInfo": "Latvian",
+				"imdb_id":     group.imdbID,
+				"poster":      "https://images.metahub.space/poster/medium/" + group.imdbID + "/img",
+			})
+			continue
+		}
+
+		torrentIDs := make([]string, 0, len(group.results))
+		for _, result := range group.results {
+			torrentIDs = append(torrentIDs, result.TorrentID)
+			store.Set(result.TorrentID, store.TorrentMeta{
+				TorrentURL:  result.TorrentURL,
+				MagnetURI:   result.MagnetURI,
+				Size:        result.SizeBytes,
+				Seeders:     result.Seeders,
+				InfoHash:    result.InfoHash,
+				ParsedTitle: result.Parsed,
+				CatalogItem: true,
+				CatalogType: kind,
+				CatalogName: result.TitleStr,
+			})
+		}
+		catalogMeta := s.addCatalogGroupTorrents(group.key, kind, first.TitleStr, torrentIDs)
+		if s.bt != nil && !catalogMeta.CatalogEpisodesLoaded {
+			episodes, complete := s.loadCatalogEpisodes(r.Context(), catalogMeta, cfg.MaxConcurrentTorrents)
+			s.setCatalogGroupEpisodes(group.key, episodes, complete)
+			catalogMeta.CatalogEpisodes = episodes
+			catalogMeta.CatalogEpisodesLoaded = complete
+		} else if s.bt == nil {
+			debuglog.Printf("[catalog] skipping episode discovery for title=%q: torrent client is unavailable", first.TitleStr)
+		} else {
+			debuglog.Printf("[catalog] reusing cached episode discovery for title=%q episodes=%d complete=%t", first.TitleStr, len(catalogMeta.CatalogEpisodes), catalogMeta.CatalogEpisodesLoaded)
+		}
+		meta := map[string]any{
+			"id":          catalogItemIDPrefix + group.key,
+			"type":        kind,
+			"name":        first.TitleStr,
+			"description": fmt.Sprintf("%s\n%d torrents", streamDescription(first), len(catalogMeta.CatalogTorrents)),
+			"releaseInfo": "Latvian",
+		}
+		if kind == "series" {
+			meta["videos"] = catalogEpisodeVideos(catalogItemIDPrefix+group.key, catalogMeta.CatalogEpisodes)
+		}
+		metas = append(metas, meta)
+	}
+	debuglog.Printf("[catalog] returning %d metas for type=%q page=%d", len(metas), kind, page)
+	writeJSON(w, 200, map[string]any{"metas": metas})
+}
+
+func (s *Server) handleCatalogItemStreams(w http.ResponseWriter, r *http.Request, raw, torrentID, kind string, season, episode int, cfg config.Config) {
+	meta, ok := store.Get(torrentID)
+	if !ok || !meta.CatalogItem || meta.CatalogType != kind || s.bt == nil {
+		writeJSON(w, 200, map[string]any{"streams": []any{}})
+		return
+	}
+	torrentIDs := meta.CatalogTorrents
+	if len(torrentIDs) == 0 {
+		torrentIDs = []string{torrentID}
+	}
+	base := strings.TrimRight(cfg.AddonPublicURL, "/")
+	streams := make([]map[string]any, 0)
+	appendFileStream := func(sourceID, sourceName string, fileIndex int, filePath string, fileSize int64) {
+		fileName := path.Base(filePath)
+		if kind == "series" && episode > 0 {
+			fileName = fmt.Sprintf("S%02dE%02d · %s", season, episode, fileName)
+		}
+		streams = append(streams, map[string]any{
+			"name":        "Jackett · " + fileName,
+			"description": fmt.Sprintf("%s\n%s · %s", sourceName, filePath, formatSize(fileSize)),
+			"url":         fmt.Sprintf("%s/stream/%s/%s/%d", base, raw, sourceID, fileIndex+1),
+			"behaviorHints": map[string]any{
+				"notWebReady": true,
+				"bingeGroup":  "jackstream-" + torrentID,
+			},
+		})
+	}
+	if meta.CatalogEpisodesLoaded {
+		for _, video := range meta.CatalogEpisodes {
+			if kind == "series" && episode > 0 && (video.Season != season || video.Episode != episode) {
+				continue
+			}
+			sourceMeta, ok := store.Get(video.TorrentID)
+			if !ok {
+				debuglog.Printf("[server] catalog torrent metadata expired for %q", video.TorrentID)
+				continue
+			}
+			sourceName := sourceMeta.CatalogName
+			if sourceName == "" {
+				sourceName = meta.CatalogName
+			}
+			appendFileStream(video.TorrentID, sourceName, video.FileIndex, video.Title, video.Size)
+		}
+		writeJSON(w, 200, map[string]any{"streams": streams})
+		return
+	}
+	for _, sourceID := range torrentIDs {
+		sourceMeta, ok := store.Get(sourceID)
+		if !ok {
+			debuglog.Printf("[server] catalog torrent metadata expired for %q", sourceID)
+			continue
+		}
+		sourceName := sourceMeta.CatalogName
+		if sourceName == "" {
+			sourceName = meta.CatalogName
+		}
+		files, err := s.bt.ListCatalogVideoFiles(r.Context(), sourceID)
+		if err != nil {
+			debuglog.Printf("[server] failed listing files for catalog torrent %q: %v", sourceID, err)
+			continue
+		}
+		for _, file := range files {
+			if kind == "series" && !catalogFileMatchesEpisode(sourceName, file.Path, season, episode) {
+				continue
+			}
+			appendFileStream(sourceID, sourceName, file.Index, file.Path, file.Size)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"streams": streams})
+}
+
+func parseCatalogEpisodeID(id string) (string, int, int, bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) == 1 {
+		return id, 0, 0, true
+	}
+	if len(parts) != 3 || parts[0] == "" {
+		return "", 0, 0, false
+	}
+	season, seasonErr := strconv.Atoi(parts[1])
+	episode, episodeErr := strconv.Atoi(parts[2])
+	if seasonErr != nil || episodeErr != nil || season < 0 || episode <= 0 {
+		return "", 0, 0, false
+	}
+	return parts[0], season, episode, true
+}
+
+func catalogFileMatchesEpisode(releaseTitle, filePath string, season, episode int) bool {
+	if episode <= 0 {
+		return true
+	}
+	fileMarkers := seriesmarker.Parse(filePath)
+	releaseMarkers := seriesmarker.Parse(releaseTitle)
+	if len(fileMarkers.Episodes) > 0 {
+		if !fileMarkers.Matches(0, episode) {
+			return false
+		}
+		if len(fileMarkers.Seasons) > 0 {
+			return fileMarkers.Matches(season, episode)
+		}
+		if len(releaseMarkers.Seasons) > 0 {
+			return releaseMarkers.Matches(season, 0)
+		}
+		return true
+	}
+	if len(releaseMarkers.Episodes) > 0 {
+		return releaseMarkers.Matches(season, episode)
+	}
+	return len(releaseMarkers.Seasons) == 0 || releaseMarkers.Matches(season, 0)
+}
+
 func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 	raw := r.PathValue("config")
 	kind := r.PathValue("type")
@@ -168,6 +838,21 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.SetMaxConcurrent(cfg.MaxConcurrentTorrents)
+	if strings.HasPrefix(idPath, catalogItemIDPrefix) {
+		catalogID := strings.TrimPrefix(idPath, catalogItemIDPrefix)
+		season, episode := 0, 0
+		if kind == "series" {
+			var validID bool
+			catalogID, season, episode, validID = parseCatalogEpisodeID(catalogID)
+			if !validID {
+				debuglog.Printf("[server] invalid catalog series ID %q", idPath)
+				writeJSON(w, 200, map[string]any{"streams": []any{}})
+				return
+			}
+		}
+		s.handleCatalogItemStreams(w, r, raw, catalogID, kind, season, episode, cfg)
+		return
+	}
 
 	meta, err := tmdb.Resolve(r.Context(), idPath, cfg.TMDBAPIKey)
 	if err != nil {
@@ -189,8 +874,6 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 		sorted = sorted[:cfg.MaxResults]
 	}
 
-	base := strings.TrimRight(cfg.AddonPublicURL, "/")
-	streams := make([]map[string]any, 0, len(sorted))
 	for _, rr := range sorted {
 		store.Set(rr.TorrentID, store.TorrentMeta{
 			TorrentURL:  rr.TorrentURL,
@@ -203,15 +886,23 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 			Season:      meta.Season,
 			Episode:     meta.Episode,
 		})
-		streams = append(streams, map[string]any{
-			"name":        streamName(rr),
-			"description": streamDescription(rr),
-			"url":         fmt.Sprintf("%s/stream/%s/%s/0", base, raw, rr.TorrentID),
-			"behaviorHints": map[string]any{
-				"notWebReady": true,
-				"bingeGroup":  "jackstream",
-			},
-		})
+	}
+
+	base := strings.TrimRight(cfg.AddonPublicURL, "/")
+	streams := make([]map[string]any, 0, len(sorted))
+	for _, rr := range sorted {
+		appendStream := func(name, description, streamURL string) {
+			streams = append(streams, map[string]any{
+				"name":        name,
+				"description": description,
+				"url":         streamURL,
+				"behaviorHints": map[string]any{
+					"notWebReady": true,
+					"bingeGroup":  "jackstream",
+				},
+			})
+		}
+		appendStream(streamName(rr), streamDescription(rr), fmt.Sprintf("%s/stream/%s/%s/0", base, raw, rr.TorrentID))
 	}
 
 	writeJSON(w, 200, map[string]any{"streams": streams})

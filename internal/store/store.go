@@ -8,15 +8,30 @@ import (
 )
 
 type TorrentMeta struct {
-	TorrentURL  string
-	MagnetURI   string
-	Size        int64
-	Seeders     int
-	InfoHash    string
-	ParsedTitle parser.Parsed
-	Series      bool
-	Season      int
-	Episode     int
+	TorrentURL            string
+	MagnetURI             string
+	Size                  int64
+	Seeders               int
+	InfoHash              string
+	ParsedTitle           parser.Parsed
+	Series                bool
+	Season                int
+	Episode               int
+	CatalogItem           bool
+	CatalogType           string
+	CatalogName           string
+	CatalogTorrents       []string
+	CatalogEpisodes       []CatalogEpisode
+	CatalogEpisodesLoaded bool
+}
+
+type CatalogEpisode struct {
+	Season    int
+	Episode   int
+	TorrentID string
+	FileIndex int
+	Title     string
+	Size      int64
 }
 
 const TTL = 2 * time.Hour

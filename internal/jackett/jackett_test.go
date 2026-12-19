@@ -1,10 +1,25 @@
 package jackett
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/lborruto/jackstream/internal/tmdb"
 )
+
+func TestJackettResponseAcceptsNumericOrStringIMDbID(t *testing.T) {
+	var response jackettResponse
+	err := json.Unmarshal([]byte(`{"Results":[{"Imdb":1234567},{"Imdb":"tt7654321"},{"Imdb":null}]}`), &response)
+	if err != nil {
+		t.Fatalf("unmarshal Jackett response: %v", err)
+	}
+	want := []string{"1234567", "tt7654321", ""}
+	for index, expected := range want {
+		if got := string(response.Results[index].IMDB); got != expected {
+			t.Errorf("IMDb ID %d = %q, want %q", index, got, expected)
+		}
+	}
+}
 
 func TestBuildQuerySeriesUsesShowNameOnly(t *testing.T) {
 	meta := tmdb.Meta{Season: 2, Episode: 5}
