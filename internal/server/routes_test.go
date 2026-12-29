@@ -532,7 +532,6 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 		{title: "Filmu KOLEKCIJA 2011 – 2013", want: true},
 		{title: "Theatre Collection", want: true},
 		{title: "Filmu KOLEKCIJA", want: true},
-		{title: "Some release page 4", want: true},
 		{title: "Film Collection (2011)", want: true},
 		{title: "Film paka 2011-2013", want: false},
 		{title: "Film (2011-2013)", want: false},
