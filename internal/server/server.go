@@ -64,7 +64,10 @@ type ExtraProp struct {
 
 const catalogItemIDPrefix = "jackstream_"
 
-var catalogIMDBIDPattern = regexp.MustCompile(`^tt\d+$`)
+var (
+	catalogIMDBIDPattern    = regexp.MustCompile(`^tt\d+$`)
+	catalogYearRangePattern = regexp.MustCompile(`(?:19|20)\d{2}\s*[-–—]\s*(?:19|20)\d{2}`)
+)
 
 func baseManifest() Manifest {
 	return Manifest{
@@ -284,7 +287,8 @@ func catalogIsMultiVideoCollection(title string) bool {
 	title = strings.ToLower(title)
 	return strings.Contains(title, "collection") ||
 		strings.Contains(title, "kolekcija") ||
-		strings.Contains(title, "paka")
+		strings.Contains(title, "paka") ||
+		catalogYearRangePattern.MatchString(title)
 }
 
 func (s *Server) addCatalogGroupTorrents(groupKey, kind, name string, torrentIDs []string) store.TorrentMeta {

@@ -533,8 +533,11 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 		{title: "Theatre Collection", want: true},
 		{title: "Filmu KOLEKCIJA", want: true},
 		{title: "Film Collection (2011)", want: true},
-		{title: "Film paka 2011-2013", want: false},
-		{title: "Film (2011-2013)", want: false},
+		{title: "Film paka 2011-2013", want: true},
+		{title: "Film (2010-2013)", want: true},
+		{title: "Film (2011 – 2013)", want: true},
+		{title: "Film (2012—2013)", want: true},
+		{title: "Film (2011)", want: false},
 	}
 	for _, tt := range tests {
 		if got := catalogIsMultiVideoCollection(tt.title); got != tt.want {
@@ -546,7 +549,7 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 		w.Header().Set("Content-Type", "application/rss+xml")
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
-<item><title>Theatre Collection (2011-2013)</title><link>http://jackett.test/download/1</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="imdbid" value="7654321"/></item>
+<item><title>Film (2010-2013)</title><link>http://jackett.test/download/1</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="imdbid" value="7654321"/></item>
 </channel></rss>`)
 	}))
 	defer jackett.Close()
