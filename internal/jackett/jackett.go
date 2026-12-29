@@ -345,20 +345,11 @@ func parseTorznabResults(items []torznabItem, kind string, minSeeders int) []Res
 	return out
 }
 
-// Search fans out across titles, adding an IMDb query for movies, and deduplicates results.
+// Search prefers an IMDb query when available; otherwise it fans out across titles.
 func Search(ctx context.Context, titles []string, meta tmdb.Meta, kind string, c config.Config) []Result {
 	variants := append([]string(nil), titles...)
-	if kind == "movie" && meta.IMDB != "" {
-		hasIMDB := false
-		for _, title := range variants {
-			if title == meta.IMDB {
-				hasIMDB = true
-				break
-			}
-		}
-		if !hasIMDB {
-			variants = append(variants, meta.IMDB)
-		}
+	if meta.IMDB != "" {
+		variants = []string{meta.IMDB}
 	}
 	debuglog.Printf("[jackett] search kind=%q season=%d episode=%d variants=%q", kind, meta.Season, meta.Episode, variants)
 

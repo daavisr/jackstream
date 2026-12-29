@@ -13,6 +13,7 @@ type TorrentMeta struct {
 	Size                  int64
 	Seeders               int
 	InfoHash              string
+	Freeleech             bool
 	ParsedTitle           parser.Parsed
 	Series                bool
 	Season                int

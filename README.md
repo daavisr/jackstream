@@ -200,7 +200,7 @@ Both work. `notWebReady: true` tells Stremio to use the native player rather tha
 Some Stremio clients (older Windows builds in particular) mishandle the port in `stremio://` deep-link URIs. Workaround: copy the `https://…:7001/<base64>/manifest.json` URL shown below the button, then in Stremio click the puzzle-piece icon → paste into *Add-on Repository URL*.
 
 **Loading failed when I click a stream.**
-Most often because the container restarted (e.g. Komodo redeploy) and the in-memory `torrentStore` was wiped while Stremio still had a cached list of stream URLs. Close and re-open the movie in Stremio to force a fresh stream-list fetch.
+The in-memory torrent map has a 2 h TTL. New no-IMDb catalog entries can refresh their stream list from Jackett after that cache expires or the container restarts. Entries saved before this refresh support was added need to be opened from the catalog once to get a refreshable ID. If playback itself fails, close and re-open the item to fetch a fresh stream URL.
 
 ## Environment variables
 

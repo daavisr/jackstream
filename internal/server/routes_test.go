@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lborruto/jackstream/internal/bt"
 	"github.com/lborruto/jackstream/internal/config"
 	"github.com/lborruto/jackstream/internal/store"
 )
@@ -130,6 +133,106 @@ func TestCatalogSeriesMetaReturnsSelectableEpisodes(t *testing.T) {
 	}
 }
 
+func TestCatalogFileStreamShowsFilenameAndFreeleech(t *testing.T) {
+	const groupID = "catalog_stream_freeleech-test"
+	store.Set(groupID, store.TorrentMeta{
+		CatalogItem:           true,
+		CatalogType:           "movie",
+		CatalogName:           "Torrent.Release.Title",
+		CatalogTorrents:       []string{"torrent-freeleech"},
+		CatalogEpisodes:       []store.CatalogEpisode{{TorrentID: "torrent-freeleech", FileIndex: 2, Title: "Actual.Movie.File.mkv", Size: 1024}},
+		CatalogEpisodesLoaded: true,
+	})
+	store.Set("torrent-freeleech", store.TorrentMeta{
+		CatalogName: "Torrent.Release.Title",
+		Freeleech:  true,
+	})
+
+	cfg, err := config.Encode(config.Config{
+		JackettURL:     "http://127.0.0.1:9117",
+		JackettAPIKey:  "x",
+		TMDBAPIKey:     "y",
+		AddonPublicURL: "http://127.0.0.1:7000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(New(&bt.Client{}).BuildHandler())
+	defer srv.Close()
+
+	code, body := doGet(t, fmt.Sprintf("%s/%s/stream/movie/jackstream_%s.json", srv.URL, cfg, groupID))
+	if code != http.StatusOK {
+		t.Fatalf("stream status: %d body: %v", code, body)
+	}
+	streams, _ := body["streams"].([]any)
+	if len(streams) != 1 {
+		t.Fatalf("streams = %v, want one stream", streams)
+	}
+	stream, _ := streams[0].(map[string]any)
+	if got := stream["name"]; got != "🆓 FREE · Jackett · Actual.Movie.File.mkv" {
+		t.Errorf("stream name = %v, want selected filename with freeleech marker", got)
+	}
+	if got, _ := stream["description"].(string); !strings.HasPrefix(got, "Actual.Movie.File.mkv\n") || !strings.Contains(got, "🆓 FREELEECH") {
+		t.Errorf("stream description = %q, want filename first and freeleech marker", got)
+	}
+}
+
+func TestCatalogMetaRefreshesMissingCustomItem(t *testing.T) {
+	const sourceURL = "http://jackett.test/download/recent"
+	hash := sha1.Sum([]byte(sourceURL))
+	torrentID := hex.EncodeToString(hash[:])[:12]
+	var jackettRequests int
+	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jackettRequests++
+		if got := r.URL.Query().Get("q"); got != "recent release" {
+			t.Errorf("Jackett query = %q, want the original catalog search", got)
+		}
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<item><title>Recent Release</title><link>`+sourceURL+`</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="downloadvolumefactor" value="0"/></item>
+</channel></rss>`)
+	}))
+	defer jackett.Close()
+
+	cfg, err := config.Encode(config.Config{
+		JackettURL:     jackett.URL,
+		JackettAPIKey:  "test-key",
+		TMDBAPIKey:     "unused",
+		AddonPublicURL: "http://addon.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemID := catalogItemIDPrefix + encodeCatalogItemRef("recent release", 0, torrentID)
+	addon := httptest.NewServer(New(nil).BuildHandler())
+	defer addon.Close()
+
+	metaURL := fmt.Sprintf("%s/%s/meta/movie/%s.json", addon.URL, cfg, itemID)
+	code, body := doGet(t, metaURL)
+	if code != http.StatusOK {
+		t.Fatalf("meta refresh status: %d body: %v", code, body)
+	}
+	meta, _ := body["meta"].(map[string]any)
+	if meta["name"] != "Recent Release" {
+		t.Fatalf("refreshed meta = %v, want the Jackett release", meta)
+	}
+	refreshed, ok := store.Get(catalogGroupKey(cfg, "movie", "", torrentID))
+	if !ok || !refreshed.CatalogItem || len(refreshed.CatalogTorrents) != 1 {
+		t.Fatalf("catalog group was not restored: %+v, found=%t", refreshed, ok)
+	}
+	if source, ok := store.Get(torrentID); !ok || !source.Freeleech {
+		t.Errorf("refreshed source metadata missing freeleech: %+v, found=%t", source, ok)
+	}
+
+	if _, body := doGet(t, metaURL); body["meta"] == nil {
+		t.Errorf("cached meta lookup returned no metadata: %v", body)
+	}
+	if jackettRequests != 1 {
+		t.Errorf("Jackett refresh requests = %d, want one", jackettRequests)
+	}
+}
+
 func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 	for _, tt := range []struct {
 		kind        string
@@ -234,6 +337,12 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 			}
 			if meta["imdb_id"] != "tt1234567" || meta["poster"] != "https://images.metahub.space/poster/medium/tt1234567/img" {
 				t.Errorf("IMDb poster missing from catalog meta: %v", meta)
+			}
+			customMeta, _ := metas[1].(map[string]any)
+			customID, _ := customMeta["id"].(string)
+			ref, ok := decodeCatalogItemRef(strings.TrimPrefix(customID, catalogItemIDPrefix))
+			if !ok || ref.query != tt.search || ref.page != 0 {
+				t.Errorf("custom catalog ID does not preserve refresh context: id=%q ref=%+v", customID, ref)
 			}
 		})
 	}
@@ -414,15 +523,18 @@ func TestCatalogGroupsTorrentsByIMDbID(t *testing.T) {
 	}
 }
 
-func TestCatalogCollectionOverrideOnlyAppliesToMovies(t *testing.T) {
+func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 	tests := []struct {
 		title string
 		want  bool
 	}{
 		{title: "Film Collection (2011-2013)", want: true},
 		{title: "Filmu KOLEKCIJA 2011 – 2013", want: true},
-		{title: "Filmu paka 2011-2013", want: true},
-		{title: "Film Collection (2011)", want: false},
+		{title: "Theatre Collection", want: true},
+		{title: "Filmu KOLEKCIJA", want: true},
+		{title: "Some release page 4", want: true},
+		{title: "Film Collection (2011)", want: true},
+		{title: "Film paka 2011-2013", want: false},
 		{title: "Film (2011-2013)", want: false},
 	}
 	for _, tt := range tests {
@@ -474,11 +586,14 @@ func TestCatalogCollectionOverrideOnlyAppliesToMovies(t *testing.T) {
 	}
 	metas, _ = body["metas"].([]any)
 	if len(metas) != 1 {
-		t.Fatalf("want one IMDb series meta, got %v", metas)
+		t.Fatalf("want one custom series meta, got %v", metas)
 	}
 	meta, _ = metas[0].(map[string]any)
-	if meta["id"] != "tt7654321" || meta["imdb_id"] != "tt7654321" {
-		t.Errorf("series collection should remain grouped by IMDb ID: %v", meta)
+	if id, _ := meta["id"].(string); !strings.HasPrefix(id, catalogItemIDPrefix) {
+		t.Errorf("series collection with IMDb ID was not assigned a custom file-discovery ID: %v", meta["id"])
+	}
+	if _, hasIMDbID := meta["imdb_id"]; hasIMDbID {
+		t.Errorf("series collection meta should use file discovery instead of IMDb metadata: %v", meta)
 	}
 }
 

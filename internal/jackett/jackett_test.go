@@ -1,9 +1,13 @@
 package jackett
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/lborruto/jackstream/internal/config"
 	"github.com/lborruto/jackstream/internal/tmdb"
 )
 
@@ -25,6 +29,52 @@ func TestBuildQuerySeriesUsesShowNameOnly(t *testing.T) {
 	meta := tmdb.Meta{Season: 2, Episode: 5}
 	if got := buildQuery("Example Show", meta, "series"); got != "Example Show" {
 		t.Fatalf("buildQuery() = %q, want show name only", got)
+	}
+}
+
+func TestSearchUsesIMDbIDWhenAvailable(t *testing.T) {
+	queries := make(chan string, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query().Get("Query")
+		_, _ = w.Write([]byte(`{"Results":[]}`))
+	}))
+	defer server.Close()
+
+	originalClient := httpClient
+	httpClient = server.Client()
+	defer func() { httpClient = originalClient }()
+
+	cfg := config.Config{JackettURL: server.URL}
+	tests := []struct {
+		name   string
+		titles []string
+		meta   tmdb.Meta
+		kind   string
+		want   string
+	}{
+		{
+			name: "series IMDb ID", titles: []string{"Example Show", "Original Show"},
+			meta: tmdb.Meta{IMDB: "tt1234567", Season: 2, Episode: 5}, kind: "series", want: "tt1234567",
+		},
+		{
+			name: "movie IMDb ID", titles: []string{"Example Movie"},
+			meta: tmdb.Meta{IMDB: "tt7654321", Year: 2024}, kind: "movie", want: "tt7654321",
+		},
+		{
+			name: "movie without IMDb ID", titles: []string{"Example Movie"},
+			meta: tmdb.Meta{Year: 2024}, kind: "movie", want: "Example Movie 2024",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			Search(context.Background(), tt.titles, tt.meta, tt.kind, cfg)
+			if len(queries) != 1 {
+				t.Fatalf("made %d requests, want exactly one", len(queries))
+			}
+			if got := <-queries; got != tt.want {
+				t.Fatalf("query = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
