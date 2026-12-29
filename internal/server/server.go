@@ -262,7 +262,7 @@ func (s *Server) resolveCatalogGroup(ctx context.Context, raw, kind, id string, 
 			continue
 		}
 		imdbID := result.IMDB
-		if catalogIsMultiVideoCollection(result.TitleStr) {
+		if kind == "movie" && catalogIsMultiVideoCollection(result.TitleStr) {
 			imdbID = ""
 		}
 		if catalogIMDBIDPattern.MatchString(imdbID) {
@@ -768,7 +768,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	groupIndices := make(map[string]int, len(sorted))
 	for _, result := range sorted {
 		imdbID := result.IMDB
-		if catalogIsMultiVideoCollection(result.TitleStr) {
+		if kind == "movie" && catalogIsMultiVideoCollection(result.TitleStr) {
 			debuglog.Printf("[catalog] treating torrent %q as multi-video despite IMDb ID %q", result.TitleStr, imdbID)
 			imdbID = ""
 		}

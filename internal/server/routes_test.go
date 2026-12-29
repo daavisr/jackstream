@@ -547,9 +547,13 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 
 	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/rss+xml")
+		title := "Film (2010-2013)"
+		if r.URL.Query().Get("cat") == "100025" {
+			title = "Series Collection S01E01 (2010-2013)"
+		}
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
-<item><title>Film (2010-2013)</title><link>http://jackett.test/download/1</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="imdbid" value="7654321"/></item>
+<item><title>`+title+`</title><link>http://jackett.test/download/1</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="imdbid" value="7654321"/></item>
 </channel></rss>`)
 	}))
 	defer jackett.Close()
@@ -588,14 +592,17 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 	}
 	metas, _ = body["metas"].([]any)
 	if len(metas) != 1 {
-		t.Fatalf("want one custom series meta, got %v", metas)
+		t.Fatalf("want one IMDb-backed series meta, got %v", metas)
 	}
 	meta, _ = metas[0].(map[string]any)
-	if id, _ := meta["id"].(string); !strings.HasPrefix(id, catalogItemIDPrefix) {
-		t.Errorf("series collection with IMDb ID was not assigned a custom file-discovery ID: %v", meta["id"])
+	if meta["id"] != "tt7654321" {
+		t.Errorf("series with IMDb ID = %v, want tt7654321", meta["id"])
 	}
-	if _, hasIMDbID := meta["imdb_id"]; hasIMDbID {
-		t.Errorf("series collection meta should use file discovery instead of IMDb metadata: %v", meta)
+	if meta["imdb_id"] != "tt7654321" {
+		t.Errorf("series IMDb metadata = %v, want tt7654321", meta["imdb_id"])
+	}
+	if meta["poster"] != "https://images.metahub.space/poster/medium/tt7654321/img" {
+		t.Errorf("series poster = %v, want IMDb poster URL", meta["poster"])
 	}
 }
 
