@@ -79,20 +79,22 @@ func baseManifest() Manifest {
 			"catalog",
 			map[string]any{
 				"name":       "meta",
-				"types":      []string{"movie", "series"},
+				"types":      []string{"movie", "series", "other"},
 				"idPrefixes": []string{catalogItemIDPrefix},
 			},
 			"stream",
 		},
-		Types:       []string{"movie", "series"},
+		Types:      []string{"movie", "series", "other"},
 		IDPrefixes:  []string{"tt", catalogItemIDPrefix},
 		BehaviorHints: map[string]bool{
 			"configurable":          true,
 			"configurationRequired": true,
 		},
 		Catalogs: []Catalog{
-			{Type: "movie", ID: "latvian_movies", Name: "Content in Latvian", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
-			{Type: "series", ID: "latvian_series", Name: "Content in Latvian", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
+			{Type: "movie", ID: "latvian_movies", Name: "Latvian (dubbed)", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
+			{Type: "series", ID: "latvian_series", Name: "Latvian (dubbed)", Extra: []ExtraProp{{Name: "search"}, {Name: "skip"}}},
+			{Type: "other", ID: "latvian_torrents", Name: "Latvian torrents", Extra: []ExtraProp{{Name: "skip"}}},
+			{Type: "other", ID: "latvian_torrents_freeleech", Name: "Latvian torrents (freeleech)", Extra: []ExtraProp{{Name: "skip"}}},
 		},
 	}
 }
@@ -152,12 +154,16 @@ func (s *Server) catalogPageState(key [32]byte) *catalogPageProgress {
 	return state
 }
 
-func catalogGroupKey(raw, kind, imdbID, torrentID string) string {
+func catalogGroupKey(raw, kind, imdbID, torrentID string, catalogIDs ...string) string {
 	identity := "torrent:" + torrentID
 	if catalogIMDBIDPattern.MatchString(imdbID) {
 		identity = "imdb:" + imdbID
 	}
-	key := sha256.Sum256([]byte(raw + "\x00" + kind + "\x00" + identity))
+	keyInput := raw + "\x00" + kind + "\x00" + identity
+	if len(catalogIDs) > 0 && catalogIDs[0] != "" && catalogIDs[0] != defaultCatalogID(kind) {
+		keyInput += "\x00" + catalogIDs[0]
+	}
+	key := sha256.Sum256([]byte(keyInput))
 	return fmt.Sprintf("catalog_group_%x", key)
 }
 
@@ -165,9 +171,18 @@ type catalogItemRef struct {
 	query     string
 	page      int
 	torrentID string
+	catalogID string
 }
 
-func encodeCatalogItemRef(query string, page int, torrentID string) string {
+func encodeCatalogItemRef(query string, page int, torrentID string, catalogID ...string) string {
+	if len(catalogID) > 0 && catalogID[0] != "" {
+		return fmt.Sprintf("v3.%s.%d.%s.%s",
+			base64.RawURLEncoding.EncodeToString([]byte(catalogID[0])),
+			page,
+			base64.RawURLEncoding.EncodeToString([]byte(query)),
+			base64.RawURLEncoding.EncodeToString([]byte(torrentID)),
+		)
+	}
 	return fmt.Sprintf("v2.%d.%s.%s",
 		page,
 		base64.RawURLEncoding.EncodeToString([]byte(query)),
@@ -177,47 +192,146 @@ func encodeCatalogItemRef(query string, page int, torrentID string) string {
 
 func decodeCatalogItemRef(id string) (catalogItemRef, bool) {
 	parts := strings.Split(id, ".")
-	if len(parts) != 4 || parts[0] != "v2" {
+	var pageIndex int
+	catalogID := ""
+	switch {
+	case len(parts) == 4 && parts[0] == "v2":
+		pageIndex = 1
+	case len(parts) == 5 && parts[0] == "v3":
+		decodedCatalogID, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return catalogItemRef{}, false
+		}
+		catalogID = string(decodedCatalogID)
+		pageIndex = 2
+	default:
 		return catalogItemRef{}, false
 	}
-	page, err := strconv.Atoi(parts[1])
+	page, err := strconv.Atoi(parts[pageIndex])
 	if err != nil || page < 0 {
 		return catalogItemRef{}, false
 	}
-	query, err := base64.RawURLEncoding.DecodeString(parts[2])
+	query, err := base64.RawURLEncoding.DecodeString(parts[pageIndex+1])
 	if err != nil {
 		return catalogItemRef{}, false
 	}
-	torrentID, err := base64.RawURLEncoding.DecodeString(parts[3])
+	torrentID, err := base64.RawURLEncoding.DecodeString(parts[pageIndex+2])
 	if err != nil || len(torrentID) == 0 {
 		return catalogItemRef{}, false
 	}
-	return catalogItemRef{query: string(query), page: page, torrentID: string(torrentID)}, true
+	return catalogItemRef{query: string(query), page: page, torrentID: string(torrentID), catalogID: catalogID}, true
 }
 
-func catalogCategory(kind string) (string, bool) {
+func defaultCatalogID(kind string) string {
 	switch kind {
 	case "movie":
-		return "100024", true
+		return "latvian_movies"
 	case "series":
+		return "latvian_series"
+	case "other":
+		return "latvian_torrents"
+	default:
+		return ""
+	}
+}
+
+func catalogCategory(kind, catalogID string) (string, bool) {
+	switch {
+	case kind == "movie" && catalogID == "latvian_movies":
+		return "100024", true
+	case kind == "series" && catalogID == "latvian_series":
 		return "100025", true
+	case (kind == "other" || kind == "movie" || kind == "series") &&
+		(catalogID == "latvian_torrents" || catalogID == "latvian_torrents_freeleech"):
+		return "", true
 	default:
 		return "", false
 	}
 }
 
+func catalogSearchKeyword(catalogID string) string {
+	switch catalogID {
+	case "latvian_torrents":
+		return "latvianFL0"
+	case "latvian_torrents_freeleech":
+		return "latvianFL1"
+	default:
+		return ""
+	}
+}
+
+func resolveOtherCatalogMediaTypes(ctx context.Context, results []jackett.Result, apiKey string, maxConcurrent int) {
+	type identityJob struct {
+		imdbID  string
+		indices []int
+	}
+	jobs := make([]identityJob, 0, len(results))
+	jobIndices := make(map[string]int, len(results))
+	for index, result := range results {
+		if !catalogIMDBIDPattern.MatchString(result.IMDB) {
+			continue
+		}
+		jobIndex, ok := jobIndices[result.IMDB]
+		if !ok {
+			jobIndex = len(jobs)
+			jobIndices[result.IMDB] = jobIndex
+			jobs = append(jobs, identityJob{imdbID: result.IMDB})
+		}
+		jobs[jobIndex].indices = append(jobs[jobIndex].indices, index)
+	}
+	if len(jobs) == 0 {
+		return
+	}
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
+	if maxConcurrent > len(jobs) {
+		maxConcurrent = len(jobs)
+	}
+
+	jobQueue := make(chan identityJob)
+	var workers sync.WaitGroup
+	for worker := 0; worker < maxConcurrent; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for job := range jobQueue {
+				meta, err := tmdb.Resolve(ctx, job.imdbID, apiKey)
+				if err != nil {
+					debuglog.Printf("[catalog] could not resolve IMDb identity %q for Other media type: %v; keeping category type", job.imdbID, err)
+					continue
+				}
+				if meta.Type != "movie" && meta.Type != "series" {
+					debuglog.Printf("[catalog] IMDb identity %q resolved to unsupported media type %q; keeping category type", job.imdbID, meta.Type)
+					continue
+				}
+				for _, index := range job.indices {
+					results[index].MediaType = meta.Type
+				}
+			}
+		}()
+	}
+	for _, job := range jobs {
+		jobQueue <- job
+	}
+	close(jobQueue)
+	workers.Wait()
+}
+
 func storeCatalogTorrent(result jackett.Result, kind string) {
 	store.Set(result.TorrentID, store.TorrentMeta{
-		TorrentURL:  result.TorrentURL,
-		MagnetURI:   result.MagnetURI,
-		Size:        result.SizeBytes,
-		Seeders:     result.Seeders,
-		InfoHash:    result.InfoHash,
-		Freeleech:   result.Freeleech,
-		ParsedTitle: result.Parsed,
-		CatalogItem: true,
-		CatalogType: kind,
-		CatalogName: result.TitleStr,
+		TorrentURL:    result.TorrentURL,
+		MagnetURI:     result.MagnetURI,
+		Size:          result.SizeBytes,
+		Seeders:       result.Seeders,
+		InfoHash:      result.InfoHash,
+		Freeleech:     result.Freeleech,
+		DubbedLatvian: result.DubbedLatvian,
+		SubtitleOnly:  result.SubtitleOnly,
+		ParsedTitle:   result.Parsed,
+		CatalogItem:   true,
+		CatalogType:   kind,
+		CatalogName:   result.TitleStr,
 	})
 }
 
@@ -240,7 +354,11 @@ func (s *Server) resolveCatalogGroup(ctx context.Context, raw, kind, id string, 
 		return id, group, ok && group.CatalogItem && group.CatalogType == kind, nil
 	}
 
-	groupID := catalogGroupKey(raw, kind, "", ref.torrentID)
+	catalogID := ref.catalogID
+	if catalogID == "" {
+		catalogID = defaultCatalogID(kind)
+	}
+	groupID := catalogGroupKey(raw, kind, "", ref.torrentID, catalogID)
 	group, ok := store.Get(groupID)
 	if ok && group.CatalogType == kind && catalogGroupHasTorrentMetadata(group) {
 		return groupID, group, true, nil
@@ -249,7 +367,7 @@ func (s *Server) resolveCatalogGroup(ctx context.Context, raw, kind, id string, 
 		s.setCatalogGroupEpisodes(groupID, nil, false)
 	}
 
-	category, ok := catalogCategory(kind)
+	category, ok := catalogCategory(kind, catalogID)
 	if !ok {
 		return groupID, store.TorrentMeta{}, false, nil
 	}
@@ -262,7 +380,7 @@ func (s *Server) resolveCatalogGroup(ctx context.Context, raw, kind, id string, 
 			continue
 		}
 		imdbID := result.IMDB
-		if kind == "movie" && catalogIsMultiVideoCollection(result.TitleStr) {
+		if catalogUsesFileListing(kind, result.TitleStr) {
 			imdbID = ""
 		}
 		if catalogIMDBIDPattern.MatchString(imdbID) {
@@ -289,6 +407,10 @@ func catalogIsMultiVideoCollection(title string) bool {
 		strings.Contains(title, "kolekcija") ||
 		strings.Contains(title, "paka") ||
 		catalogYearRangePattern.MatchString(title)
+}
+
+func catalogUsesFileListing(kind, title string) bool {
+	return (kind == "movie" || kind == "other") && catalogIsMultiVideoCollection(title)
 }
 
 func (s *Server) addCatalogGroupTorrents(groupKey, kind, name string, torrentIDs []string) store.TorrentMeta {
@@ -682,19 +804,14 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid_config", "detail": err.Error()})
 		return
 	}
-	catalogs := map[string]struct {
-		id       string
-		category string
-	}{
-		"movie":  {id: "latvian_movies", category: "100024"},
-		"series": {id: "latvian_series", category: "100025"},
-	}
-	catalog, ok := catalogs[kind]
+	catalogID := strings.SplitN(r.PathValue("id"), "/", 2)[0]
+	catalogID = strings.TrimSuffix(catalogID, ".json")
+	category, ok := catalogCategory(kind, catalogID)
 	if !ok {
 		writeJSON(w, 200, map[string]any{"metas": []any{}})
 		return
 	}
-	params, err := catalogRequestParams(r, catalog.id)
+	params, err := catalogRequestParams(r, catalogID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_catalog_extras", "detail": err.Error()})
 		return
@@ -707,7 +824,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	if query == "" {
 		query = strings.TrimSpace(params.Get("q"))
 	}
-	stateKey := sha256.Sum256([]byte(raw + "\x00" + kind + "\x00" + query))
+	stateKey := sha256.Sum256([]byte(raw + "\x00" + kind + "\x00" + catalogID + "\x00" + query))
 	pageState := s.catalogPageState(stateKey)
 	pageState.mu.Lock()
 	skipValues, hasSkip := params["skip"]
@@ -726,8 +843,12 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		pageState.hasLastSkip = true
 	}
 	page := pageState.nextPage
-	debuglog.Printf("[catalog] request type=%q query=%q skip=%q page=%d category=%s", kind, query, skip, page, catalog.category)
-	results, err := jackett.SearchCategoryPage(r.Context(), query, catalog.category, kind, page, cfg)
+	searchQuery := query
+	if keyword := catalogSearchKeyword(catalogID); keyword != "" {
+		searchQuery = keyword
+	}
+	debuglog.Printf("[catalog] request type=%q catalog=%q query=%q skip=%q page=%d category=%s", kind, catalogID, searchQuery, skip, page, category)
+	results, err := jackett.SearchCategoryPage(r.Context(), searchQuery, category, kind, page, cfg)
 	if err != nil {
 		pageState.mu.Unlock()
 		debuglog.Printf("[catalog] Jackett request failed for type=%q page=%d: %v", kind, page, err)
@@ -759,25 +880,33 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"metas": []any{}})
 		return
 	}
+	if kind == "other" {
+		resolveOtherCatalogMediaTypes(r.Context(), sorted, cfg.TMDBAPIKey, s.MaxConcurrent())
+	}
 	type catalogGroup struct {
 		key     string
 		imdbID  string
+		kind    string
 		results []jackett.Result
 	}
 	groups := make([]catalogGroup, 0, len(sorted))
 	groupIndices := make(map[string]int, len(sorted))
 	for _, result := range sorted {
+		resultKind := kind
+		if kind == "other" && (result.MediaType == "movie" || result.MediaType == "series") {
+			resultKind = result.MediaType
+		}
 		imdbID := result.IMDB
-		if kind == "movie" && catalogIsMultiVideoCollection(result.TitleStr) {
+		if catalogUsesFileListing(resultKind, result.TitleStr) {
 			debuglog.Printf("[catalog] treating torrent %q as multi-video despite IMDb ID %q", result.TitleStr, imdbID)
 			imdbID = ""
 		}
-		groupKey := catalogGroupKey(raw, kind, imdbID, result.TorrentID)
+		groupKey := catalogGroupKey(raw, resultKind, imdbID, result.TorrentID, catalogID)
 		index, ok := groupIndices[groupKey]
 		if !ok {
 			index = len(groups)
 			groupIndices[groupKey] = index
-			groups = append(groups, catalogGroup{key: groupKey, imdbID: imdbID})
+			groups = append(groups, catalogGroup{key: groupKey, imdbID: imdbID, kind: resultKind})
 		}
 		groups[index].results = append(groups[index].results, result)
 	}
@@ -788,7 +917,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		if catalogIMDBIDPattern.MatchString(group.imdbID) {
 			metas = append(metas, map[string]any{
 				"id":          group.imdbID,
-				"type":        kind,
+				"type":        group.kind,
 				"name":        first.TitleStr,
 				"description": streamDescription(first),
 				"releaseInfo": "Latvian",
@@ -801,9 +930,9 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		torrentIDs := make([]string, 0, len(group.results))
 		for _, result := range group.results {
 			torrentIDs = append(torrentIDs, result.TorrentID)
-			storeCatalogTorrent(result, kind)
+			storeCatalogTorrent(result, group.kind)
 		}
-		catalogMeta := s.addCatalogGroupTorrents(group.key, kind, first.TitleStr, torrentIDs)
+		catalogMeta := s.addCatalogGroupTorrents(group.key, group.kind, first.TitleStr, torrentIDs)
 		if s.bt != nil && !catalogMeta.CatalogEpisodesLoaded {
 			episodes, complete := s.loadCatalogEpisodes(r.Context(), catalogMeta, cfg.MaxConcurrentTorrents)
 			s.setCatalogGroupEpisodes(group.key, episodes, complete)
@@ -814,15 +943,15 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		} else {
 			debuglog.Printf("[catalog] reusing cached episode discovery for title=%q episodes=%d complete=%t", first.TitleStr, len(catalogMeta.CatalogEpisodes), catalogMeta.CatalogEpisodesLoaded)
 		}
-		itemID := catalogItemIDPrefix + encodeCatalogItemRef(query, page, first.TorrentID)
+		itemID := catalogItemIDPrefix + encodeCatalogItemRef(searchQuery, page, first.TorrentID, catalogID)
 		meta := map[string]any{
 			"id":          itemID,
-			"type":        kind,
+			"type":        group.kind,
 			"name":        first.TitleStr,
 			"description": fmt.Sprintf("%s\n%d torrents", streamDescription(first), len(catalogMeta.CatalogTorrents)),
 			"releaseInfo": "Latvian",
 		}
-		if kind == "series" {
+		if group.kind == "series" {
 			meta["videos"] = catalogEpisodeVideos(itemID, catalogMeta.CatalogEpisodes)
 		}
 		metas = append(metas, meta)
@@ -848,13 +977,20 @@ func (s *Server) handleCatalogItemStreams(w http.ResponseWriter, r *http.Request
 	}
 	base := strings.TrimRight(cfg.AddonPublicURL, "/")
 	streams := make([]map[string]any, 0)
-	appendFileStream := func(sourceID, sourceName string, fileIndex int, filePath string, fileSize int64, freeleech bool) {
+	appendFileStream := func(sourceID, sourceName string, fileIndex int, filePath string, fileSize int64, freeleech, dubbedLatvian, subtitleOnly bool) {
 		fileName := path.Base(filePath)
 		if kind == "series" && episode > 0 {
 			fileName = fmt.Sprintf("S%02dE%02d · %s", season, episode, fileName)
 		}
 		name := "Jackett · " + fileName
 		description := fmt.Sprintf("%s\n%s · %s · %s", fileName, sourceName, filePath, formatSize(fileSize))
+		if dubbedLatvian {
+			name = "🇱🇻 DUBBED · " + name
+			description += " • 🇱🇻 LATVIAN DUBBED"
+		} else if subtitleOnly {
+			name = "💬 SUBTITLES · " + name
+			description += " • 💬 SUBTITLES"
+		}
 		if freeleech {
 			name = "🆓 FREE · " + name
 			description += " • 🆓 FREELEECH"
@@ -883,7 +1019,7 @@ func (s *Server) handleCatalogItemStreams(w http.ResponseWriter, r *http.Request
 			if sourceName == "" {
 				sourceName = meta.CatalogName
 			}
-			appendFileStream(video.TorrentID, sourceName, video.FileIndex, video.Title, video.Size, sourceMeta.Freeleech)
+			appendFileStream(video.TorrentID, sourceName, video.FileIndex, video.Title, video.Size, sourceMeta.Freeleech, sourceMeta.DubbedLatvian, sourceMeta.SubtitleOnly)
 		}
 		writeJSON(w, 200, map[string]any{"streams": streams})
 		return
@@ -907,7 +1043,7 @@ func (s *Server) handleCatalogItemStreams(w http.ResponseWriter, r *http.Request
 			if kind == "series" && !catalogFileMatchesEpisode(sourceName, file.Path, season, episode) {
 				continue
 			}
-			appendFileStream(sourceID, sourceName, file.Index, file.Path, file.Size, sourceMeta.Freeleech)
+			appendFileStream(sourceID, sourceName, file.Index, file.Path, file.Size, sourceMeta.Freeleech, sourceMeta.DubbedLatvian, sourceMeta.SubtitleOnly)
 		}
 	}
 	writeJSON(w, 200, map[string]any{"streams": streams})
@@ -991,8 +1127,12 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	titles := tmdb.TitleVariants(meta)
-	debuglog.Printf("[server] resolved type=%q id=%q season=%d episode=%d; searching titles=%q", kind, idPath, meta.Season, meta.Episode, titles)
-	results := jackett.Search(r.Context(), titles, meta, kind, cfg)
+	searchKind := kind
+	if searchKind == "other" {
+		searchKind = meta.Type
+	}
+	debuglog.Printf("[server] resolved type=%q id=%q season=%d episode=%d; searching titles=%q as=%q", kind, idPath, meta.Season, meta.Episode, titles, searchKind)
+	results := jackett.Search(r.Context(), titles, meta, searchKind, cfg)
 	debuglog.Printf("[server] Jackett returned %d results for type=%q id=%q", len(results), kind, idPath)
 
 	filtered := filter.Filter(results, cfg)
@@ -1013,7 +1153,7 @@ func (s *Server) handleStreamList(w http.ResponseWriter, r *http.Request) {
 			InfoHash:    rr.InfoHash,
 			Freeleech:   rr.Freeleech,
 			ParsedTitle: rr.Parsed,
-			Series:      kind == "series",
+			Series:      searchKind == "series",
 			Season:      meta.Season,
 			Episode:     meta.Episode,
 		})
@@ -1044,6 +1184,12 @@ func streamName(r jackett.Result) string {
 	parts := []string{}
 	if r.Freeleech {
 		parts = append(parts, "🆓 FREE")
+	}
+	if r.DubbedLatvian {
+		parts = append(parts, "🇱🇻 DUBBED")
+	}
+	if r.SubtitleOnly {
+		parts = append(parts, "💬 SUBTITLES")
 	}
 	if p.Quality != "" {
 		parts = append(parts, p.Quality)
@@ -1076,7 +1222,13 @@ func streamDescription(r jackett.Result) string {
 	if r.Freeleech {
 		free = " • 🆓 FREELEECH"
 	}
-	return fmt.Sprintf("%s\n👥 %d seeds • 💾 %s%s%s%s%s", r.TitleStr, r.Seeders, size, src, codec, aud, free)
+	language := ""
+	if r.DubbedLatvian {
+		language = " • 🇱🇻 LATVIAN DUBBED"
+	} else if r.SubtitleOnly {
+		language = " • 💬 SUBTITLES"
+	}
+	return fmt.Sprintf("%s\n👥 %d seeds • 💾 %s%s%s%s%s%s", r.TitleStr, r.Seeders, size, src, codec, aud, language, free)
 }
 
 func formatSize(bytes int64) string {

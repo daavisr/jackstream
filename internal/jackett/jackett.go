@@ -26,16 +26,19 @@ import (
 )
 
 type Result struct {
-	TitleStr    string
-	TorrentURL  string
-	MagnetURI   string
-	SizeBytes   int64
-	Seeders     int
-	InfoHash    string
-	IMDB        string
-	TorrentID   string
-	Freeleech   bool
-	Parsed      parser.Parsed
+	TitleStr      string
+	TorrentURL    string
+	MagnetURI     string
+	MediaType     string
+	DubbedLatvian bool
+	SubtitleOnly  bool
+	SizeBytes     int64
+	Seeders       int
+	InfoHash      string
+	IMDB          string
+	TorrentID     string
+	Freeleech     bool
+	Parsed        parser.Parsed
 }
 
 type imdbID string
@@ -71,6 +74,7 @@ type jackettResponse struct {
 		Title               string   `json:"Title"`
 		Link                string   `json:"Link"`
 		MagnetURI           string   `json:"MagnetUri"`
+		Category            []int    `json:"Category"`
 		IMDB                imdbID   `json:"Imdb"`
 		Size                int64    `json:"Size"`
 		Seeders             int      `json:"Seeders"`
@@ -85,9 +89,10 @@ type torznabResponse struct {
 }
 
 type torznabItem struct {
-	Title     string `xml:"title"`
-	Link      string `xml:"link"`
-	Size      int64  `xml:"size"`
+	Title      string   `xml:"title"`
+	Link       string   `xml:"link"`
+	Categories []string `xml:"category"`
+	Size       int64    `xml:"size"`
 	Enclosure struct {
 		URL    string `xml:"url,attr"`
 		Length int64  `xml:"length,attr"`
@@ -114,8 +119,40 @@ func requestTimeout() time.Duration {
 }
 
 var categoriesByKind = map[string][]string{
-	"movie":  {"2000"},
-	"series": {"5000", "5070"},
+	"movie":  {"2000", "2030", "2040", "2045", "2060", "2070", "100004", "100017", "100020", "100024", "100029", "100037", "100047", "100052", "100053", "100054", "100055"},
+	"series": {"5000", "5030", "5040", "5060", "5070", "100006", "100023", "100025", "100027", "100032", "100033", "100035", "100049"},
+}
+
+func classifyCategories(categories []int, kind string) (dubbedLatvian, subtitleOnly bool) {
+	allowed := make(map[int]struct{}, len(categoriesByKind[kind]))
+	for _, category := range categoriesByKind[kind] {
+		id, err := strconv.Atoi(category)
+		if err == nil {
+			allowed[id] = struct{}{}
+		}
+	}
+	for _, category := range categories {
+		if _, ok := allowed[category]; !ok {
+			continue
+		}
+		switch {
+		case kind == "movie" && category == 2000:
+			dubbedLatvian = true
+		case kind == "movie" && category == 100024:
+			dubbedLatvian = true
+		case kind == "series" && (category == 5000 || category == 5070 || category == 100025):
+			dubbedLatvian = true
+		default:
+			subtitleOnly = true
+		}
+	}
+	if dubbedLatvian {
+		return true, false
+	}
+	if subtitleOnly {
+		return false, true
+	}
+	return dubbedLatvian, false
 }
 
 func buildQuery(title string, meta tmdb.Meta, kind string) string {
@@ -168,23 +205,39 @@ func searchOneVariantInCategories(ctx context.Context, title string, meta tmdb.M
 	return searchOneVariantOnIndexer(ctx, title, meta, kind, c, "all", categories, nil)
 }
 
+func encodeSourceSearchParams(params url.Values, categoryParam string) string {
+	encoded := params.Encode()
+	if categoryParam != "" {
+		encodedCategory := "Category=" + url.QueryEscape(categoryParam)
+		encoded = strings.Replace(encoded, encodedCategory, "Category="+categoryParam, 1)
+	}
+	return encoded
+}
+
 func searchOneVariantOnIndexer(ctx context.Context, title string, meta tmdb.Meta, kind string, c config.Config, indexer string, categories, trackers []string) []Result {
 	q := buildQuery(title, meta, kind)
 	base := strings.TrimRight(c.JackettURL, "/")
+	endpoint := base + "/api/v2.0/indexers/" + url.PathEscape(indexer) + "/results"
 	params := url.Values{}
 	params.Set("apikey", c.JackettAPIKey)
 	params.Set("Query", q)
-	for _, cat := range categories {
-		params.Add("Category[]", cat)
+	categoryParam := ""
+	if len(categories) > 0 {
+		categoryParam = strings.Join(categories, ",")
+		params.Set("Category", categoryParam)
 	}
 	for _, tracker := range trackers {
 		params.Add("Tracker[]", tracker)
 	}
-	u := base + "/api/v2.0/indexers/" + url.PathEscape(indexer) + "/results?" + params.Encode()
+	u := endpoint + "?" + encodeSourceSearchParams(params, categoryParam)
 
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout())
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		log.Printf("[jackett] variant %q request creation failed: %v", title, err)
+		return nil
+	}
 	res, err := httpClient.Do(req)
 	if err != nil {
 		log.Printf("[jackett] variant %q failed: %v", title, err)
@@ -221,17 +274,21 @@ func searchOneVariantOnIndexer(ctx context.Context, title string, meta tmdb.Meta
 			continue
 		}
 		freeleech := r.DownloadVolumeFactor != nil && *r.DownloadVolumeFactor == 0
+		dubbedLatvian, subtitleOnly := classifyCategories(r.Category, kind)
 		out = append(out, Result{
-			TitleStr:   r.Title,
-			TorrentURL: r.Link,
-			MagnetURI:  r.MagnetURI,
-			SizeBytes:  r.Size,
-			Seeders:    r.Seeders,
-			InfoHash:   ih,
-			IMDB:       string(r.IMDB),
-			TorrentID:  resultTorrentID(src, meta, kind),
-			Freeleech:  freeleech,
-			Parsed:     parser.Parse(r.Title),
+			TitleStr:      r.Title,
+			TorrentURL:    r.Link,
+			MagnetURI:     r.MagnetURI,
+			MediaType:     kind,
+			DubbedLatvian: dubbedLatvian,
+			SubtitleOnly:  subtitleOnly,
+			SizeBytes:     r.Size,
+			Seeders:       r.Seeders,
+			InfoHash:      ih,
+			IMDB:          string(r.IMDB),
+			TorrentID:     resultTorrentID(src, meta, kind),
+			Freeleech:     freeleech,
+			Parsed:        parser.Parse(r.Title),
 		})
 	}
 	debuglog.Printf("[jackett] variant query=%q kept %d of %d releases", title, len(out), len(data.Results))
@@ -244,11 +301,11 @@ func SearchCategoryPage(ctx context.Context, query, category, kind string, page 
 	params.Set("apikey", c.JackettAPIKey)
 	params.Set("t", "search")
 	query = strings.TrimSpace(query)
-	if query == "" {
-		query = "page" + strconv.Itoa(max(page, 0))
-	}
+	params.Set("ep", strconv.Itoa(max(page, 0)))
 	params.Set("q", query)
-	params.Set("cat", category)
+	if category != "" {
+		params.Set("cat", category)
+	}
 	params.Set("limit", "50")
 	u := base + "/api/v2.0/indexers/fanoin/results/torznab/api?" + params.Encode()
 	debuglog.Printf("[jackett] FANO Torznab request category=%s query=%q page=%d", category, query, max(page, 0))
@@ -299,6 +356,55 @@ func normalizeIMDBID(value string) string {
 	return ""
 }
 
+func categoryMediaType(categories []int, names []string) string {
+	movie, series := false, false
+	for _, category := range categories {
+		switch {
+		case category >= 2000 && category < 3000:
+			movie = true
+		case category >= 5000 && category < 6000:
+			series = true
+		default:
+			for kind, mapped := range categoriesByKind {
+				for _, rawID := range mapped {
+					id, err := strconv.Atoi(rawID)
+					if err != nil || id != category {
+						continue
+					}
+					switch kind {
+					case "movie":
+						movie = true
+					case "series":
+						series = true
+					}
+				}
+			}
+		}
+	}
+	for _, name := range names {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "movie", "movies":
+			movie = true
+		case "tv", "series":
+			series = true
+		default:
+			name = strings.ToLower(strings.TrimSpace(name))
+			if strings.HasPrefix(name, "movies/") || strings.HasPrefix(name, "movie/") {
+				movie = true
+			} else if strings.HasPrefix(name, "tv/") || strings.HasPrefix(name, "series/") {
+				series = true
+			}
+		}
+	}
+	if movie == series {
+		return ""
+	}
+	if movie {
+		return "movie"
+	}
+	return "series"
+}
+
 func parseTorznabResults(items []torznabItem, kind string, minSeeders int) []Result {
 	out := make([]Result, 0, len(items))
 	for _, item := range items {
@@ -329,15 +435,29 @@ func parseTorznabResults(items []torznabItem, kind string, minSeeders int) []Res
 				downloadVolumeFactor = &factor
 			}
 		}
+		var categories []int
+		for _, attr := range item.Attrs {
+			if !strings.EqualFold(attr.Name, "category") {
+				continue
+			}
+			if category, err := strconv.Atoi(attr.Value); err == nil {
+				categories = append(categories, category)
+			}
+		}
+		mediaType := categoryMediaType(categories, item.Categories)
+		if mediaType == "" {
+			mediaType = kind
+		}
 		out = append(out, Result{
 			TitleStr:   item.Title,
 			TorrentURL: item.Link,
 			MagnetURI:  magnet,
+			MediaType:  mediaType,
 			SizeBytes:  size,
 			Seeders:    seeders,
 			InfoHash:   extractInfoHash(magnet),
 			IMDB:       normalizeIMDBID(torznabAttrValue(item, "imdbid")),
-			TorrentID:  resultTorrentID(src, tmdb.Meta{}, kind),
+			TorrentID:  resultTorrentID(src, tmdb.Meta{}, mediaType),
 			Freeleech:  downloadVolumeFactor != nil && *downloadVolumeFactor == 0,
 			Parsed:     parser.Parse(item.Title),
 		})

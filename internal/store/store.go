@@ -14,6 +14,8 @@ type TorrentMeta struct {
 	Seeders               int
 	InfoHash              string
 	Freeleech             bool
+	DubbedLatvian         bool
+	SubtitleOnly          bool
 	ParsedTitle           parser.Parsed
 	Series                bool
 	Season                int

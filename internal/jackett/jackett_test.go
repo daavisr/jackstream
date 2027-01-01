@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/lborruto/jackstream/internal/config"
@@ -32,10 +33,75 @@ func TestBuildQuerySeriesUsesShowNameOnly(t *testing.T) {
 	}
 }
 
+func TestClassifyCategoriesDistinguishesDubbedFromSubtitleOnly(t *testing.T) {
+	tests := []struct {
+		name         string
+		categories   []int
+		kind         string
+		dubbed       bool
+		subtitleOnly bool
+	}{
+		{name: "movie parent", categories: []int{2000}, kind: "movie", dubbed: true},
+		{name: "movie parent with child category", categories: []int{2000, 2040}, kind: "movie", dubbed: true},
+		{name: "movie child categories", categories: []int{2040, 100037}, kind: "movie", subtitleOnly: true},
+		{name: "Latvian movie category", categories: []int{100024}, kind: "movie", dubbed: true},
+		{name: "series parent", categories: []int{5000}, kind: "series", dubbed: true},
+		{name: "series anime", categories: []int{5000, 5070}, kind: "series", dubbed: true},
+		{name: "series parent with child category", categories: []int{5000, 5040}, kind: "series", dubbed: true},
+		{name: "series child category", categories: []int{5040, 100035}, kind: "series", subtitleOnly: true},
+		{name: "Latvian series category", categories: []int{100025}, kind: "series", dubbed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dubbed, subtitleOnly := classifyCategories(tt.categories, tt.kind)
+			if dubbed != tt.dubbed || subtitleOnly != tt.subtitleOnly {
+				t.Fatalf("classifyCategories(%v, %q) = (%t, %t), want (%t, %t)", tt.categories, tt.kind, dubbed, subtitleOnly, tt.dubbed, tt.subtitleOnly)
+			}
+		})
+	}
+}
+
+func TestSearchMarksLanguageFromAllReturnedCategories(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"Results":[
+			{"Title":"Dubbed","Link":"http://jackett.test/1","Category":[2000]},
+			{"Title":"Dubbed with extra category","Link":"http://jackett.test/2","Category":[2000,2040]},
+			{"Title":"Subtitles only","Link":"http://jackett.test/3","Category":[2040,100037]}
+		]}`))
+	}))
+	defer server.Close()
+
+	originalClient := httpClient
+	httpClient = server.Client()
+	defer func() { httpClient = originalClient }()
+
+	results := Search(context.Background(), []string{"Example Movie"}, tmdb.Meta{}, "movie", config.Config{JackettURL: server.URL})
+	if len(results) != 3 {
+		t.Fatalf("got %d results, want 3", len(results))
+	}
+	if !results[0].DubbedLatvian || results[0].SubtitleOnly {
+		t.Errorf("first result language flags = dubbed:%t subtitles:%t, want dubbed", results[0].DubbedLatvian, results[0].SubtitleOnly)
+	}
+	if !results[1].DubbedLatvian || results[1].SubtitleOnly {
+		t.Errorf("multi-category result language flags = dubbed:%t subtitles:%t, want dubbed", results[1].DubbedLatvian, results[1].SubtitleOnly)
+	}
+	if results[2].DubbedLatvian || !results[2].SubtitleOnly {
+		t.Errorf("subtitle result language flags = dubbed:%t subtitles:%t, want subtitles only", results[2].DubbedLatvian, results[2].SubtitleOnly)
+	}
+}
+
 func TestSearchUsesIMDbIDWhenAvailable(t *testing.T) {
 	queries := make(chan string, 3)
+	categories := make(chan []string, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries <- r.URL.Query().Get("Query")
+		categories <- r.URL.Query()["Category"]
+		if !strings.Contains(r.URL.RawQuery, "Category=") {
+			t.Errorf("raw query does not contain unbracketed Category parameter: %q", r.URL.RawQuery)
+		}
+		if strings.Contains(r.URL.RawQuery, "%2C") || strings.Contains(r.URL.RawQuery, "Category%5B%5D") {
+			t.Errorf("raw query encodes category parameter: %q", r.URL.RawQuery)
+		}
 		_, _ = w.Write([]byte(`{"Results":[]}`))
 	}))
 	defer server.Close()
@@ -73,6 +139,17 @@ func TestSearchUsesIMDbIDWhenAvailable(t *testing.T) {
 			}
 			if got := <-queries; got != tt.want {
 				t.Fatalf("query = %q, want %q", got, tt.want)
+			}
+			gotCategories := <-categories
+			var wantCategories string
+			switch tt.kind {
+			case "movie":
+				wantCategories = "2000,2030,2040,2045,2060,2070,100004,100017,100020,100024,100029,100037,100047,100052,100053,100054,100055"
+			case "series":
+				wantCategories = "5000,5030,5040,5060,5070,100006,100023,100025,100027,100032,100033,100035,100049"
+			}
+			if len(gotCategories) != 1 || gotCategories[0] != wantCategories {
+				t.Fatalf("categories = %v, want [%s]", gotCategories, wantCategories)
 			}
 		})
 	}

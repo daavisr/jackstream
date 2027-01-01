@@ -14,8 +14,16 @@ import (
 
 	"github.com/lborruto/jackstream/internal/bt"
 	"github.com/lborruto/jackstream/internal/config"
+	"github.com/lborruto/jackstream/internal/jackett"
 	"github.com/lborruto/jackstream/internal/store"
+	"github.com/lborruto/jackstream/internal/tmdb"
 )
+
+type routeRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f routeRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -34,6 +42,23 @@ func doGet(t *testing.T, url string) (int, map[string]any) {
 	var m map[string]any
 	_ = json.Unmarshal(body, &m)
 	return res.StatusCode, m
+}
+
+func setTMDBFindResponse(t *testing.T, body string) {
+	t.Helper()
+	tmdb.ClearCache()
+	tmdb.SetHTTPClient(&http.Client{Transport: routeRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})})
+	t.Cleanup(func() {
+		tmdb.SetHTTPClient(http.DefaultClient)
+		tmdb.ClearCache()
+	})
 }
 
 func TestManifestRoot(t *testing.T) {
@@ -67,11 +92,41 @@ func TestManifestRoot(t *testing.T) {
 	if !hasMetaResource {
 		t.Errorf("manifest resources do not include meta: %v", resources)
 	}
-	if catalogs, _ := body["catalogs"].([]any); len(catalogs) != 2 {
-		t.Errorf("want two Latvian catalogs, got %v", body["catalogs"])
+	hasOtherType := false
+	manifestTypes, _ := body["types"].([]any)
+	for _, manifestType := range manifestTypes {
+		if manifestType == "other" {
+			hasOtherType = true
+			break
+		}
+	}
+	if !hasOtherType {
+		t.Errorf("manifest types do not include other: %v", body["types"])
+	}
+	if catalogs, _ := body["catalogs"].([]any); len(catalogs) != 4 {
+		t.Errorf("want four Latvian catalogs, got %v", body["catalogs"])
 	} else {
+		wantCatalogNames := map[string]string{
+			"latvian_movies":             "Latvian (dubbed)",
+			"latvian_series":             "Latvian (dubbed)",
+			"latvian_torrents":           "Latvian torrents",
+			"latvian_torrents_freeleech": "Latvian torrents (freeleech)",
+		}
+		wantCatalogTypes := map[string]string{
+			"latvian_movies":             "movie",
+			"latvian_series":             "series",
+			"latvian_torrents":           "other",
+			"latvian_torrents_freeleech": "other",
+		}
 		for _, rawCatalog := range catalogs {
 			catalog, _ := rawCatalog.(map[string]any)
+			id := catalog["id"].(string)
+			if want := wantCatalogNames[id]; catalog["name"] != want {
+				t.Errorf("catalog %q name = %v, want %q", id, catalog["name"], want)
+			}
+			if want := wantCatalogTypes[id]; catalog["type"] != want {
+				t.Errorf("catalog %q type = %v, want %q", id, catalog["type"], want)
+			}
 			extra, _ := catalog["extra"].([]any)
 			hasSkip := false
 			for _, rawExtra := range extra {
@@ -134,20 +189,6 @@ func TestCatalogSeriesMetaReturnsSelectableEpisodes(t *testing.T) {
 }
 
 func TestCatalogFileStreamShowsFilenameAndFreeleech(t *testing.T) {
-	const groupID = "catalog_stream_freeleech-test"
-	store.Set(groupID, store.TorrentMeta{
-		CatalogItem:           true,
-		CatalogType:           "movie",
-		CatalogName:           "Torrent.Release.Title",
-		CatalogTorrents:       []string{"torrent-freeleech"},
-		CatalogEpisodes:       []store.CatalogEpisode{{TorrentID: "torrent-freeleech", FileIndex: 2, Title: "Actual.Movie.File.mkv", Size: 1024}},
-		CatalogEpisodesLoaded: true,
-	})
-	store.Set("torrent-freeleech", store.TorrentMeta{
-		CatalogName: "Torrent.Release.Title",
-		Freeleech:  true,
-	})
-
 	cfg, err := config.Encode(config.Config{
 		JackettURL:     "http://127.0.0.1:9117",
 		JackettAPIKey:  "x",
@@ -160,20 +201,106 @@ func TestCatalogFileStreamShowsFilenameAndFreeleech(t *testing.T) {
 	srv := httptest.NewServer(New(&bt.Client{}).BuildHandler())
 	defer srv.Close()
 
-	code, body := doGet(t, fmt.Sprintf("%s/%s/stream/movie/jackstream_%s.json", srv.URL, cfg, groupID))
-	if code != http.StatusOK {
-		t.Fatalf("stream status: %d body: %v", code, body)
+	tests := []struct {
+		name       string
+		freeleech  bool
+		dubbed     bool
+		subtitles  bool
+		wantName   string
+		wantLabels  []string
+	}{
+		{
+			name:      "freeleech-dubbed",
+			freeleech: true,
+			dubbed:    true,
+			wantName:  "🆓 FREE · 🇱🇻 DUBBED · Jackett · Actual.Movie.File.mkv",
+			wantLabels: []string{
+				"🆓 FREELEECH",
+				"🇱🇻 LATVIAN DUBBED",
+			},
+		},
+		{
+			name:      "subtitles",
+			subtitles: true,
+			wantName:  "💬 SUBTITLES · Jackett · Actual.Movie.File.mkv",
+			wantLabels: []string{
+				"💬 SUBTITLES",
+			},
+		},
 	}
-	streams, _ := body["streams"].([]any)
-	if len(streams) != 1 {
-		t.Fatalf("streams = %v, want one stream", streams)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			groupID := "catalog_stream_" + tt.name
+			torrentID := "torrent-" + tt.name
+			store.Set(groupID, store.TorrentMeta{
+				CatalogItem:           true,
+				CatalogType:           "movie",
+				CatalogName:           "Torrent.Release.Title",
+				CatalogTorrents:       []string{torrentID},
+				CatalogEpisodes:       []store.CatalogEpisode{{TorrentID: torrentID, FileIndex: 2, Title: "Actual.Movie.File.mkv", Size: 1024}},
+				CatalogEpisodesLoaded: true,
+			})
+			store.Set(torrentID, store.TorrentMeta{
+				CatalogName:    "Torrent.Release.Title",
+				Freeleech:      tt.freeleech,
+				DubbedLatvian:  tt.dubbed,
+				SubtitleOnly:   tt.subtitles,
+			})
+
+			code, body := doGet(t, fmt.Sprintf("%s/%s/stream/movie/jackstream_%s.json", srv.URL, cfg, groupID))
+			if code != http.StatusOK {
+				t.Fatalf("stream status: %d body: %v", code, body)
+			}
+			streams, _ := body["streams"].([]any)
+			if len(streams) != 1 {
+				t.Fatalf("streams = %v, want one stream", streams)
+			}
+			stream, _ := streams[0].(map[string]any)
+			if got := stream["name"]; got != tt.wantName {
+				t.Errorf("stream name = %v, want %q", got, tt.wantName)
+			}
+			description, _ := stream["description"].(string)
+			if !strings.HasPrefix(description, "Actual.Movie.File.mkv\n") {
+				t.Errorf("stream description = %q, want filename first", description)
+			}
+			for _, label := range tt.wantLabels {
+				if !strings.Contains(description, label) {
+					t.Errorf("stream description = %q, want %q", description, label)
+				}
+			}
+		})
 	}
-	stream, _ := streams[0].(map[string]any)
-	if got := stream["name"]; got != "🆓 FREE · Jackett · Actual.Movie.File.mkv" {
-		t.Errorf("stream name = %v, want selected filename with freeleech marker", got)
+}
+
+func TestStreamNameAndDescriptionMarkLanguageType(t *testing.T) {
+	tests := []struct {
+		name          string
+		result        jackett.Result
+		wantName      string
+		wantDescLabel string
+	}{
+		{
+			name:          "Latvian dubbed",
+			result:        jackett.Result{DubbedLatvian: true},
+			wantName:      "🎬 Jackett\n🇱🇻 DUBBED",
+			wantDescLabel: "🇱🇻 LATVIAN DUBBED",
+		},
+		{
+			name:          "subtitles only",
+			result:        jackett.Result{SubtitleOnly: true},
+			wantName:      "🎬 Jackett\n💬 SUBTITLES",
+			wantDescLabel: "💬 SUBTITLES",
+		},
 	}
-	if got, _ := stream["description"].(string); !strings.HasPrefix(got, "Actual.Movie.File.mkv\n") || !strings.Contains(got, "🆓 FREELEECH") {
-		t.Errorf("stream description = %q, want filename first and freeleech marker", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := streamName(tt.result); got != tt.wantName {
+				t.Errorf("stream name = %q, want %q", got, tt.wantName)
+			}
+			if got := streamDescription(tt.result); !strings.Contains(got, tt.wantDescLabel) {
+				t.Errorf("stream description = %q, want %q", got, tt.wantDescLabel)
+			}
+		})
 	}
 }
 
@@ -234,6 +361,7 @@ func TestCatalogMetaRefreshesMissingCustomItem(t *testing.T) {
 }
 
 func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
+	setTMDBFindResponse(t, `{"movie_results":[{"id":1,"title":"The Simpsons S01E01","original_title":"The Simpsons S01E01","release_date":"2024-01-01"}],"tv_results":[]}`)
 	for _, tt := range []struct {
 		kind        string
 		catalog     string
@@ -244,15 +372,17 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 		hasQuery    bool
 		pathExtra   bool
 		skip        string
-		page        string
+		ep          string
 	}{
-		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "The Simpsons", searchParam: "query", query: "The Simpsons", hasQuery: true, page: "0"},
-		{kind: "movie", catalog: "latvian_movies", category: "100024", hasQuery: true, page: "0"},
-		{kind: "series", catalog: "latvian_series", category: "100025", search: "The Simpsons", query: "The Simpsons", hasQuery: true, page: "0"},
-		{kind: "series", catalog: "latvian_series", category: "100025", hasQuery: true, page: "0"},
-		{kind: "movie", catalog: "latvian_movies", category: "100024", hasQuery: true, skip: "100", page: "0"},
-		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "Some random words", query: "Some random words", hasQuery: true, pathExtra: true, skip: "100", page: "0"},
-		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "Some random words", searchParam: "q", query: "Some random words", hasQuery: true, page: "0"},
+		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "The Simpsons", searchParam: "query", query: "The Simpsons", hasQuery: true, ep: "0"},
+		{kind: "movie", catalog: "latvian_movies", category: "100024", hasQuery: true, ep: "0"},
+		{kind: "series", catalog: "latvian_series", category: "100025", search: "The Simpsons", query: "The Simpsons", hasQuery: true, ep: "0"},
+		{kind: "series", catalog: "latvian_series", category: "100025", hasQuery: true, ep: "0"},
+		{kind: "other", catalog: "latvian_torrents", query: "latvianFL0", hasQuery: true, ep: "0"},
+		{kind: "other", catalog: "latvian_torrents_freeleech", query: "latvianFL1", hasQuery: true, ep: "0"},
+		{kind: "movie", catalog: "latvian_movies", category: "100024", hasQuery: true, skip: "100", ep: "0"},
+		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "Some random words", query: "Some random words", hasQuery: true, pathExtra: true, skip: "100", ep: "0"},
+		{kind: "movie", catalog: "latvian_movies", category: "100024", search: "Some random words", searchParam: "q", query: "Some random words", hasQuery: true, ep: "0"},
 	} {
 		t.Run(fmt.Sprintf("%s-%s", tt.kind, tt.search), func(t *testing.T) {
 			jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -265,10 +395,10 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 				if got := r.URL.Query().Get("cat"); got != tt.category {
 					t.Errorf("Jackett category = %q, want %q", got, tt.category)
 				}
-				wantQuery := tt.query
-				if wantQuery == "" {
-					wantQuery = "page" + tt.page
+				if tt.category == "" && r.URL.Query().Has("cat") {
+					t.Errorf("Jackett request unexpectedly contains a category filter")
 				}
+				wantQuery := tt.query
 				if got := r.URL.Query().Get("q"); got != wantQuery {
 					t.Errorf("Jackett query = %q, want %q", got, wantQuery)
 				}
@@ -278,8 +408,11 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 				if got := r.URL.Query().Get("limit"); got != "50" {
 					t.Errorf("Jackett limit = %q, want 50", got)
 				}
-				if r.URL.Query().Has("offset") {
-					t.Errorf("Jackett request unexpectedly contains offset")
+				if got := r.URL.Query().Get("ep"); got != tt.ep {
+					t.Errorf("Jackett ep page = %q, want %q", got, tt.ep)
+				}
+				if !r.URL.Query().Has("ep") {
+					t.Errorf("Jackett request is missing the ep page parameter")
 				}
 				w.Header().Set("Content-Type", "application/rss+xml")
 				_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
@@ -332,7 +465,11 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 				t.Fatalf("want two catalog results despite maxResults=1, got %v", body["metas"])
 			}
 			meta, _ := metas[0].(map[string]any)
-			if meta["name"] != "The Simpsons S01E01" || meta["type"] != tt.kind {
+			wantMetaType := tt.kind
+			if tt.kind == "other" {
+				wantMetaType = "movie"
+			}
+			if meta["name"] != "The Simpsons S01E01" || meta["type"] != wantMetaType {
 				t.Errorf("unexpected catalog meta: %v", meta)
 			}
 			if meta["imdb_id"] != "tt1234567" || meta["poster"] != "https://images.metahub.space/poster/medium/tt1234567/img" {
@@ -341,24 +478,60 @@ func TestLatvianCatalogsSearchJackettCategory(t *testing.T) {
 			customMeta, _ := metas[1].(map[string]any)
 			customID, _ := customMeta["id"].(string)
 			ref, ok := decodeCatalogItemRef(strings.TrimPrefix(customID, catalogItemIDPrefix))
-			if !ok || ref.query != tt.search || ref.page != 0 {
+			wantRefQuery := tt.search
+			if tt.kind == "other" {
+				wantRefQuery = tt.query
+			}
+			if !ok || ref.query != wantRefQuery || ref.page != 0 || ref.catalogID != tt.catalog {
 				t.Errorf("custom catalog ID does not preserve refresh context: id=%q ref=%+v", customID, ref)
 			}
 		})
 	}
 }
 
+func TestOtherCatalogsUseFreeleechMarkerAndPaginate(t *testing.T) {
+	var requests []string
+	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Query().Get("q")+":"+r.URL.Query().Get("ep"))
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0"?><rss version="2.0"><channel>
+<item><title>Latvian torrent</title><link>http://jackett.test/download/1</link><size>1024</size><torznab:attr name="seeders" value="5"/></item>
+</channel></rss>`)
+	}))
+	defer jackett.Close()
+
+	cfg, err := config.Encode(config.Config{
+		JackettURL:     jackett.URL,
+		JackettAPIKey:  "test-key",
+		TMDBAPIKey:     "unused",
+		AddonPublicURL: "http://addon.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addon := httptest.NewServer(New(nil).BuildHandler())
+	defer addon.Close()
+
+	for _, skip := range []int{0, 100} {
+		url := fmt.Sprintf("%s/%s/catalog/other/latvian_torrents_freeleech.json?skip=%d", addon.URL, cfg, skip)
+		if code, _ := doGet(t, url); code != http.StatusOK {
+			t.Fatalf("skip=%d status = %d, want %d", skip, code, http.StatusOK)
+		}
+	}
+	if len(requests) != 2 || requests[0] != "latvianFL1:0" || requests[1] != "latvianFL1:1" {
+		t.Fatalf("Jackett requests = %v, want [latvianFL1:0 latvianFL1:1]", requests)
+	}
+}
+
 func TestCatalogPageCounterResetsAfterEmptyPage(t *testing.T) {
 	var requestPages []string
 	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query().Get("q")
-		const pageMarker = "page"
-		if !strings.HasPrefix(query, pageMarker) {
-			t.Errorf("Jackett query %q does not contain a page marker", query)
-			http.Error(w, "missing page marker", http.StatusBadRequest)
+		page := r.URL.Query().Get("ep")
+		if page == "" {
+			t.Errorf("Jackett request is missing ep page parameter")
+			http.Error(w, "missing ep page parameter", http.StatusBadRequest)
 			return
 		}
-		page := strings.TrimPrefix(query, pageMarker)
 		requestPages = append(requestPages, page)
 		w.Header().Set("Content-Type", "application/rss+xml")
 		if page == "2" {
@@ -415,14 +588,13 @@ func TestCatalogPageCounterResetsAfterEmptyPage(t *testing.T) {
 func TestCatalogPageCounterResetsWhenSkipMovesBackwards(t *testing.T) {
 	var requestPages []string
 	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query().Get("q")
-		const pageMarker = "page"
-		if !strings.HasPrefix(query, pageMarker) {
-			t.Errorf("Jackett query %q does not contain a page marker", query)
-			http.Error(w, "missing page marker", http.StatusBadRequest)
+		page := r.URL.Query().Get("ep")
+		if page == "" {
+			t.Errorf("Jackett request is missing ep page parameter")
+			http.Error(w, "missing ep page parameter", http.StatusBadRequest)
 			return
 		}
-		requestPages = append(requestPages, strings.TrimPrefix(query, pageMarker))
+		requestPages = append(requestPages, page)
 		w.Header().Set("Content-Type", "application/rss+xml")
 		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
@@ -461,7 +633,7 @@ func TestCatalogPageCounterResetsWhenSkipMovesBackwards(t *testing.T) {
 func TestCatalogGroupsTorrentsByIMDbID(t *testing.T) {
 	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/rss+xml")
-		if strings.HasSuffix(r.URL.Query().Get("q"), "page1") {
+		if r.URL.Query().Get("ep") == "1" {
 			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
 <item><title>Movie Remux</title><link>http://jackett.test/download/3</link><size>4096</size><torznab:attr name="seeders" value="8"/><torznab:attr name="imdbid" value="1234567"/></item>
@@ -524,6 +696,7 @@ func TestCatalogGroupsTorrentsByIMDbID(t *testing.T) {
 }
 
 func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
+	setTMDBFindResponse(t, `{"movie_results":[{"id":1,"title":"Film (2010-2013)","original_title":"Film (2010-2013)","release_date":"2010-01-01"}],"tv_results":[]}`)
 	tests := []struct {
 		title string
 		want  bool
@@ -586,6 +759,22 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 		t.Errorf("movie collection meta should use file discovery instead of IMDb metadata: %v", meta)
 	}
 
+	code, body = doGet(t, fmt.Sprintf("%s/%s/catalog/other/latvian_torrents.json", addon.URL, cfg))
+	if code != http.StatusOK {
+		t.Fatalf("other catalog status: %d body: %v", code, body)
+	}
+	metas, _ = body["metas"].([]any)
+	if len(metas) != 1 {
+		t.Fatalf("want one custom Other collection meta, got %v", metas)
+	}
+	meta, _ = metas[0].(map[string]any)
+	if id, _ := meta["id"].(string); !strings.HasPrefix(id, catalogItemIDPrefix) {
+		t.Errorf("Other collection with IMDb ID was not assigned a custom file-discovery ID: %v", meta["id"])
+	}
+	if _, hasIMDbID := meta["imdb_id"]; hasIMDbID {
+		t.Errorf("Other collection meta should use file discovery instead of IMDb metadata: %v", meta)
+	}
+
 	code, body = doGet(t, fmt.Sprintf("%s/%s/catalog/series/latvian_series.json", addon.URL, cfg))
 	if code != http.StatusOK {
 		t.Fatalf("series status: %d body: %v", code, body)
@@ -603,6 +792,148 @@ func TestCatalogCollectionOverrideIgnoresIMDbID(t *testing.T) {
 	}
 	if meta["poster"] != "https://images.metahub.space/poster/medium/tt7654321/img" {
 		t.Errorf("series poster = %v, want IMDb poster URL", meta["poster"])
+	}
+}
+
+func TestOtherIMDbCatalogEntriesFindSources(t *testing.T) {
+	tests := []struct {
+		name        string
+		imdbID      string
+		tmdbReply   string
+		wantCat     string
+		resultCat   int
+	}{
+		{
+			name:      "movie",
+			imdbID:    "tt1234567",
+			tmdbReply: `{"movie_results":[{"id":1,"title":"Example Movie","original_title":"Example Movie","release_date":"2024-01-01"}],"tv_results":[]}`,
+			wantCat:   "2000,",
+			resultCat: 2000,
+		},
+		{
+			name:      "series",
+			imdbID:    "tt7654321",
+			tmdbReply: `{"movie_results":[],"tv_results":[{"id":2,"name":"Example Show","original_name":"Example Show","first_air_date":"2024-01-01"}]}`,
+			wantCat:   "5000,",
+			resultCat: 5000,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmdb.ClearCache()
+			tmdb.SetHTTPClient(&http.Client{Transport: routeRoundTripper(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(tt.tmdbReply)),
+					Request:    r,
+				}, nil
+			})})
+			t.Cleanup(func() {
+				tmdb.SetHTTPClient(http.DefaultClient)
+				tmdb.ClearCache()
+			})
+
+			var jackettQuery, jackettCategory string
+			jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				jackettQuery = r.URL.Query().Get("Query")
+				jackettCategory = r.URL.Query().Get("Category")
+				_, _ = fmt.Fprintf(w, `{"Results":[{"Title":"Example release","Link":"http://jackett.test/download/1","Category":[%d],"Seeders":5}]}`, tt.resultCat)
+			}))
+			defer jackett.Close()
+
+			cfg, err := config.Encode(config.Config{
+				JackettURL:     jackett.URL,
+				JackettAPIKey:  "test-key",
+				TMDBAPIKey:     "test-key",
+				AddonPublicURL: "http://addon.test",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			addon := httptest.NewServer(New(nil).BuildHandler())
+			defer addon.Close()
+
+			code, body := doGet(t, fmt.Sprintf("%s/%s/stream/other/%s.json", addon.URL, cfg, tt.imdbID))
+			if code != http.StatusOK {
+				t.Fatalf("status: %d body: %v", code, body)
+			}
+			streams, _ := body["streams"].([]any)
+			if len(streams) != 1 {
+				t.Fatalf("streams = %v, want one IMDb-backed source", streams)
+			}
+			if jackettQuery != tt.imdbID {
+				t.Errorf("Jackett query = %q, want IMDb ID %q", jackettQuery, tt.imdbID)
+			}
+			if !strings.HasPrefix(jackettCategory, tt.wantCat) {
+				t.Errorf("Jackett categories = %q, want prefix %q", jackettCategory, tt.wantCat)
+			}
+		})
+	}
+}
+
+func TestOtherCatalogEntriesPreferIMDbTypeAndFallbackToCategory(t *testing.T) {
+	tmdb.ClearCache()
+	tmdb.SetHTTPClient(&http.Client{Transport: routeRoundTripper(func(r *http.Request) (*http.Response, error) {
+		var body string
+		switch {
+		case strings.Contains(r.URL.Path, "tt1234567"):
+			body = `{"movie_results":[{"id":1,"title":"Latvian movie","original_title":"Latvian movie","release_date":"2024-01-01"}],"tv_results":[]}`
+		case strings.Contains(r.URL.Path, "tt7654321"):
+			body = `{"movie_results":[],"tv_results":[{"id":2,"name":"Latvian series","original_name":"Latvian series","first_air_date":"2024-01-01"}]}`
+		default:
+			return nil, fmt.Errorf("unexpected TMDB request: %s", r.URL)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    r,
+		}, nil
+	})})
+	t.Cleanup(func() {
+		tmdb.SetHTTPClient(http.DefaultClient)
+		tmdb.ClearCache()
+	})
+
+	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+<item><title>Latvian movie</title><link>http://jackett.test/movie</link><size>1024</size><torznab:attr name="seeders" value="5"/><torznab:attr name="category" value="5020"/><torznab:attr name="imdbid" value="1234567"/></item>
+<item><title>Latvian series</title><link>http://jackett.test/series</link><size>2048</size><torznab:attr name="seeders" value="5"/><torznab:attr name="category" value="2010"/><torznab:attr name="imdbid" value="7654321"/></item>
+<item><title>Category-only movie</title><link>http://jackett.test/category-only</link><size>512</size><torznab:attr name="seeders" value="5"/><torznab:attr name="category" value="2010"/></item>
+</channel></rss>`)
+	}))
+	defer jackett.Close()
+
+	cfg, err := config.Encode(config.Config{
+		JackettURL:     jackett.URL,
+		JackettAPIKey:  "test-key",
+		TMDBAPIKey:     "test-key",
+		AddonPublicURL: "http://addon.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addon := httptest.NewServer(New(nil).BuildHandler())
+	defer addon.Close()
+
+	code, body := doGet(t, fmt.Sprintf("%s/%s/catalog/other/latvian_torrents.json", addon.URL, cfg))
+	if code != http.StatusOK {
+		t.Fatalf("status: %d body: %v", code, body)
+	}
+	metas, _ := body["metas"].([]any)
+	if len(metas) != 3 {
+		t.Fatalf("metas = %v, want movie, series, and category-only entries", metas)
+	}
+	gotTypes := make(map[string]string, len(metas))
+	for _, rawMeta := range metas {
+		meta, _ := rawMeta.(map[string]any)
+		gotTypes[fmt.Sprint(meta["name"])] = fmt.Sprint(meta["type"])
+	}
+	if gotTypes["Latvian movie"] != "movie" || gotTypes["Latvian series"] != "series" || gotTypes["Category-only movie"] != "movie" {
+		t.Errorf("Other catalog item types = %v, want IMDb-based movie/series types with category fallback", gotTypes)
 	}
 }
 
@@ -692,14 +1023,13 @@ func TestCatalogCustomSeriesFilesBecomeEpisodes(t *testing.T) {
 func TestCatalogPageCounterRetriesFailedPage(t *testing.T) {
 	var requestPages []string
 	jackett := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query().Get("q")
-		const pageMarker = "page"
-		if !strings.HasPrefix(query, pageMarker) {
-			t.Errorf("Jackett query %q does not contain a page marker", query)
-			http.Error(w, "missing page marker", http.StatusBadRequest)
+		page := r.URL.Query().Get("ep")
+		if page == "" {
+			t.Errorf("Jackett request is missing ep page parameter")
+			http.Error(w, "missing ep page parameter", http.StatusBadRequest)
 			return
 		}
-		requestPages = append(requestPages, strings.TrimPrefix(query, pageMarker))
+		requestPages = append(requestPages, page)
 		if len(requestPages) == 1 {
 			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
 			return

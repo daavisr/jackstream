@@ -96,12 +96,13 @@ search:
     - path: browse_old.php
   inputs:
     $raw: "{{ range .Categories }}c{{.}}=1&{{end}}"
-    search: '{{ if .Query.IMDBID }}{{ .Query.IMDBID }}{{ else }}{{ re_replace .Keywords "(?i)^page[0-9]+$" "" }}{{ end }}'
-    incldead: 1
+    search: '{{ if .Query.IMDBID }}{{ .Query.IMDBID }}{{ else }}{{ re_replace .Keywords "(?i)^latvianFL[01]$" "" }}{{ end }}'
+    incldead: 0
     sort: "{{ .Config.sort }}"
     type: "{{ .Config.type }}"
-    page: '{{ re_replace .Query.Q "(?i)^page([0-9]+)$|.*" "$1" }}'
+    page: "{{ .Query.Ep }}"
     mode: 1
+    sgold: '{{ if eq .Query.Q "latvianFL1" }}on{{ else }}{{ end }}'
   rows:
     selector: tr.browse_actions
   fields:
